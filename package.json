@@ -1,0 +1,69 @@
+{
+  "name": "@slnknrr/str-im",
+  "version": "1.2.0",
+  "description": "Zero-allocation string engine: unique-character iterators, UTF-8 buffer inspection without decoding, run detection, Unicode classification. Numbers in the core, strings only at the boundary.",
+  "keywords": [
+    "string",
+    "utf8",
+    "unicode",
+    "buffer",
+    "iterator",
+    "generator",
+    "lazy",
+    "zero-allocation",
+    "grapheme",
+    "codepoint",
+    "truncate",
+    "homoglyph",
+    "mixed-script",
+    "entropy",
+    "aho-corasick"
+  ],
+  "license": "MIT",
+  "author": "Yury Slinkin <slnknrr.dev@gmail.com> (https://github.com/slnknrr-dev)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm/issues"
+  },
+  "homepage": "https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm/tree/str-im#readme",
+  "funding": {
+    "type": "ko-fi",
+    "url": "https://ko-fi.com/slnknrr"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/str-im.d.ts",
+      "default": "./src/str-im.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./src/str-im.js",
+  "types": "./types/str-im.d.ts",
+  "files": [
+    "src",
+    "types/str-im.d.ts",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "bench": "node bench/index.js",
+    "types": "tsc -p tsconfig.json",
+    "tables": "node tools/build-tables.js",
+    "prepublishOnly": "npm run types && npm test"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

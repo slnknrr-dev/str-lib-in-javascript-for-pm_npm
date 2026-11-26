@@ -1,0 +1,2334 @@
+//=== LIBRARY-WIDE CONVENTIONS ===
+//
+//1. PHILOSOPHY. str-im adds only what String lacks. Plainly iterating characters is
+//   already done by for..of (code points) and str[i] (code units) — nothing to duplicate.
+//   So the whole *char family iterates UNIQUE characters, not every character.
+//
+//2. MEMORY. The core runs on NUMBERS (code unit / code point), not on strings.
+//   A number < 2^31 in v8 is a Smi — it lives inside the pointer, no allocation at all.
+//   Set<number> hashes by value, Set<string> by string contents; the former is cheaper.
+//   A string appears exactly once — at the public boundary, in _emit.
+//   For cp < 0x10000 String.fromCharCode hits v8's single-character string table
+//   (the char is already cached by the engine) => 0 allocations too. Allocation is
+//   unavoidable only on a surrogate pair (2 code units, no cache for them).
+//
+//3. REUSE. There are many public methods, but the only real string traversal lives in
+//   _units/_runits. Everything else are transducer layers (_points, _where, _uniq, _map,
+//   _take, _emit) that take an iterator of numbers and return an iterator of numbers.
+//   Any public method = a composition of 2-4 links. No new traversal code appears.
+//
+//4. PLUGGABLE DATA SOURCE. The core never touches src directly — only through an adapter
+//   (see _adapter). Out of the box: string, Uint8Array/Buffer (utf-8), Array<number>.
+//   Register your own type and the whole method family starts working with it.
+//   The adapter is resolved ONCE per call and stored in a local variable, so the hot loop
+//   pays neither a Map lookup nor a megamorphic call.
+//
+//5. RETURN CODES of predicates (starts/ends/contains): 0 — no, 1 — yes, -1 — matched in full.
+//   -1 is truthy, so if (contains(a,b)) works as expected, yet "contains" and "equals"
+//   stay distinguishable without a second call. This is load-bearing, not an accident.
+//   NOTE: this is a CORE convention. str-ez wrappers must return a plain boolean outward,
+//   otherwise the word "ez" in the name would be a lie.
+//
+//6. ERRORS AND PRIMING. TypeError — wrong type. RangeError — index/length out of range.
+//   NotFound — target not found (its own class, so it is caught apart from bugs).
+//   A generator's body doesn't run until the first next(), so validation inside it would
+//   fire not at call time but whenever, in someone else's stack.
+//   The fix is PRIMING, and it is the very "compute one ahead":
+//     - the generator does ALL validation and setup before its first yield;
+//     - the first yield is a dummy barrier, carrying no value;
+//     - the calling method pulls next() once, crossing the barrier, and returns the generator.
+//   Result: the exception is thrown synchronously from the call, like an ordinary function,
+//   while useful values start at the second yield, so the consumer loses nothing.
+//   Cost — one idle yield per call and zero per element.
+//   Priming does NOT hinder completion: the barrier is crossed before the consumer pulls.
+//   CONSEQUENCE FOR CODE: a public "generator" is an ordinary method returning an
+//   already-crossed-barrier generator (return this._prime(this._gxxx(...))). Writing it
+//   as function* was impossible: validation would then move into the consumer's stack, i.e.
+//   exactly what this point forbids.
+//
+//7. LAZINESS AND max. A generator already stops when the consumer stops pulling, so max is
+//   sugar (internal _take), not an optimization. It is still needed: it lets you ask "are
+//   there more than N unique characters" and bail without an external counter.
+//   max < 1 — we throw: such a call is meaningless and almost always a bug at the call site.
+//
+//8. INTERNAL GENERATORS YIELD INDICES, NOT VALUES.
+//   This answers "how do you yield a [char, length] pair without allocation": you don't —
+//   so the pair need not be yielded. We yield ONE number, a boundary, and derive the rest:
+//   value = element at the index, length = next boundary minus current.
+//   Public methods differ only in what they pull out of the boundary.
+//   Hence the n suffix in the public API (omitn, splitn) — "give me the raw boundaries".
+//   CONSEQUENCE: where one traversal needs both boundaries and values (_runs, _win), the
+//   generator takes a mode and yields ONE projection. That is cheaper and more honest than
+//   three near-identical generators, and does not break "one number per yield".
+//
+//9. SATURATION. Where we count with a limit (runc, near), on reaching the limit we return
+//   Infinity, not the limit itself: an honest "at least this many" that does not get
+//   confused with a real result that happens to equal the limit.
+//
+//10. TABLES INSTEAD OF REGEXPS. Not one character-class check uses a regexp:
+//   /\p{L}/u.test(s) needs a string, i.e. an allocation per character in a hot loop.
+//   Instead — a sorted Int32Array of ranges and a binary search over the number.
+//   Tables are generated by an offline script (npm run tables) from Unicode properties, not
+//   at runtime, and load lazily: didn't ask about punctuation — its table doesn't exist in memory.
+//   HONEST CAVEAT: tables.js source holds STRINGS (25 KB for all of Unicode).
+//   A string always exists — it is part of the module text. What is built lazily is the
+//   Int32Array, and that is the real memory. Truly "not existing" is unreachable here without
+//   async import(), and async inside a generator would mean an async iterator across the
+//   whole public API — a price out of all proportion to the gain.
+//
+//11. THE CLASS IS A VTABLE, NOT A BAG OF FUNCTIONS.  <<< the architecture's load-bearing decision
+//   Every internal call goes ONLY through this._helper(...), never through a direct function
+//   reference and never through an import. It looks like needless indirection, but it is
+//   exactly what makes str-ez possible: replace one method in a subclass and you replace it
+//   in ALL methods that use it, without touching their code. Free functions can't do this —
+//   they need a registry or a parameter in every signature, which is costlier and dirtier.
+//   Cost: a call through the prototype instead of a direct one. For a monomorphic call site
+//   v8 inlines it, so the cost is zero — but only as long as point 12 holds.
+//   DEVIATION FROM THE DRAFT: _class/_script/_width/_fold/_cplen were meant to be static,
+//   but static can't be called via this, so it can't be overridden in a subclass either.
+//   These are exactly the methods most often overridden (a custom width for the terminal,
+//   a custom folding for the Turkish i), so they became instance methods. Static remained
+//   only use/alphabet/confuse — those are registration, process-wide by nature.
+//
+//12. CONFIGURATIONS MUST BE FEW AND LONG-LIVED.
+//   The flip side of point 11: if more than 4 distinct str-im subclasses live in the process,
+//   the internal method call sites go from polymorphic to megamorphic, the inline cache
+//   degrades into a hash lookup, and all the savings from points 2-3 are wiped out.
+//   Hence rules that MUST land in the README in big letters:
+//     - _strim(overrides) is called at module load, not on every request
+//     - the result is cached by the overrides object (WeakMap); the same object yields
+//       literally the same class, not two identical ones
+//     - the default path pays nothing at all: the singleton is created once and is not subclassed
+//   Dev-build diagnostic: a counter of created configurations, a warning after the 4th.
+//
+//13. MUTABLE STRING (Mut). Everything above READS. Mut is the one place that WRITES, and it
+//   does so under one strategy: a single buffer, edits that only ever SHRINK it, one string at
+//   the end. A string is decoded once into a Uint16Array; a utf-8 buffer is edited in the
+//   caller's own memory. Every edit streams over one of the engine's index generators and
+//   compacts with copyWithin BEHIND the read position — no intermediate string, no second
+//   buffer, no per-element allocation. An edit that would need the buffer to grow (an ellipsis
+//   that does not fit, a case fold that gets wider in utf-8) is a RangeError BEFORE the first
+//   write, so a Mut is never left half-edited. The object is a registered source (point 4),
+//   so every reading method works on it as it is. Growing operations (esc, skel, deburr) do
+//   not belong here, and that is a feature: the strategy is the guarantee.
+
+import * as T from './tables.js';
+
+export const UNICODE = T.UNICODE;
+
+//=========================================================================
+//=== ERRORS (point 6)
+//=========================================================================
+
+//target not found. Its own class, not a generic Error: "substring not found" is a
+//routine outcome, caught pointwise, and must not be indistinguishable from a typo in code.
+export class NotFound extends Error {
+	constructor(what) {
+		super(`str-im: not found: ${what}`);
+		this.name = 'NotFound';
+	}
+}
+
+//=========================================================================
+//=== SOURCE ADAPTERS (point 4)
+//=== dec says how to treat elements: 0 — utf-16 code units, 1 — utf-8 bytes,
+//=== 2 — ready code points. One number instead of three different interfaces:
+//=== the branch on it is taken ONCE before the loop, not per element.
+//=========================================================================
+
+const STR = Object.freeze({ size: (s) => s.length, at: (s, i) => s.charCodeAt(i), dec: 0 });
+const U8 = Object.freeze({ size: (b) => b.length, at: (b, i) => b[i], dec: 1 });
+const ARR = Object.freeze({ size: (a) => a.length, at: (a, i) => a[i], dec: 2 });
+
+const REG = new Map(); //Map<constructor, adapter> — user sources
+const ALPHA = new Map(); //Map<name, {v: Set<number>, c: Set<number>}>
+const TABS = Object.create(null); //cache of materialized Int32Array
+const ACS = new Map(); //cache of Aho-Corasick automata, see _ac
+const AC_MAX = 32;
+const U8ENC = new TextEncoder(); //utf-8 needles (_needles) and the Mut boundary (point 13)
+const U8DEC = new TextDecoder();
+
+//base64 -> 6-bit value (inverse of the alphabet from build-tables.js). Uint8Array(128),
+//indexed straight by charCodeAt: no Map, no branches in _decode. `d & 31` — the low
+//5 VLQ bits, `d & 32` — the continuation bit.
+const B64I = (() => {
+	const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+	const t = new Uint8Array(128);
+	for (let i = 0; i < B64.length; i++) t[B64.charCodeAt(i)] = i;
+	return t;
+})();
+
+//grapheme cluster break classes (UAX #29). They match G from tools/build-tables.js —
+//these are exactly the numbers stored in the GCB table. LV/LVT are not in the table
+//(Hangul syllables AC00..D7A3 are computed arithmetically in _gcb), so their ids are
+//above the tabular ones: they are born only at runtime and collide with nothing in the
+//table. All values 0..13 fit in 4 bits — the table's high bit 16 is Extended_Pictographic (see _gcb).
+const GCB = Object.freeze({
+	OTHER: 0, CR: 1, LF: 2, CTRL: 3, EXTEND: 4, ZWJ: 5, RI: 6, PREPEND: 7,
+	SPACING: 8, HL: 9, HV: 10, HT: 11, LV: 12, LVT: 13,
+});
+
+class strim {
+
+	//=========================================================================
+	//=== 0. INFRASTRUCTURE. All the real code lives here.
+	//=== The public methods below are compositions. Every call goes through this (point 11).
+	//=========================================================================
+
+	//--- 0.1 data source ---
+
+	//registry of source adapters. Resolved once per public call, the result stored in a
+	//local variable and passed onward as the adp parameter.
+	_adapter(src) {
+		if (typeof src === 'string') return STR;
+		if (src instanceof Uint8Array) return U8; //Buffer is a Uint8Array too
+		if (Array.isArray(src)) return ARR;
+		if (src != null) {
+			const a = REG.get(src.constructor);
+			if (a) return a;
+		}
+		throw new TypeError(`str-im: unsupported source ${src === null ? 'null' : typeof src}. Register it via strim.use(ctor, adapter)`);
+	}
+
+	//registering your own type. Static, not an instance method: the registry is process-wide,
+	//otherwise two instances would see different type sets and point 4 would stop working.
+	static use(ctor, adapter) {
+		if (typeof ctor !== 'function') throw new TypeError('str-im: use(ctor, adapter) — ctor must be a constructor');
+		if (!adapter || typeof adapter.size !== 'function' || typeof adapter.at !== 'function') {
+			throw new TypeError('str-im: an adapter must have size(src) and at(src, i)');
+		}
+		const dec = adapter.dec | 0;
+		if (dec < 0 || dec > 2) throw new RangeError('str-im: adapter.dec must be 0 (utf-16), 1 (utf-8) or 2 (code points)');
+		REG.set(ctor, Object.freeze({ size: adapter.size, at: adapter.at, dec }));
+		return ctor;
+	}
+
+	//--- 0.2 traversal (the only two places with an index loop) ---
+
+	*_units(src, adp) {
+		const size = adp.size(src);
+		for (let i = 0; i < size; i++) yield adp.at(src, i);
+	}
+
+	*_runits(src, adp) {
+		for (let i = adp.size(src) - 1; i >= 0; i--) yield adp.at(src, i);
+	}
+
+	//code units -> code points. The very "compute one ahead": on seeing a high surrogate
+	//(0xD800..0xDBFF) you must peek at the next unit.
+	//We keep ONE number in a local variable as a lookahead buffer — not an array, not an object.
+	//If there is no next unit or it is not a low surrogate — we yield the lone surrogate as is
+	//(we neither fix nor throw on a broken string: it is the user's data, not our business).
+	//The extra lookahead doesn't hinder completion: the buffer is flushed after the loop.
+	*_points(units) {
+		let hi = -1;
+		for (const u of units) {
+			if (hi >= 0) {
+				if (u >= 0xdc00 && u <= 0xdfff) { yield (hi - 0xd800) * 0x400 + u - 0xdc00 + 0x10000; hi = -1; continue; }
+				yield hi; //lone high surrogate — yield as is
+				hi = -1;
+			}
+			if (u >= 0xd800 && u <= 0xdbff) { hi = u; continue; }
+			yield u;
+		}
+		if (hi >= 0) yield hi;
+	}
+
+	//R->L: mirror image, but you must look back — the LOW surrogate arrives first, then the HIGH.
+	*_rpoints(runits) {
+		let lo = -1;
+		for (const u of runits) {
+			if (lo >= 0) {
+				if (u >= 0xd800 && u <= 0xdbff) { yield (u - 0xd800) * 0x400 + lo - 0xdc00 + 0x10000; lo = -1; continue; }
+				yield lo;
+				lo = -1;
+			}
+			if (u >= 0xdc00 && u <= 0xdfff) { lo = u; continue; }
+			yield u;
+		}
+		if (lo >= 0) yield lo;
+	}
+
+	//utf-8 -> code points. Streaming automaton by lead byte: 0xxxxxxx=1, 110=2,
+	//1110=3, 11110=4. Broken input doesn't throw, it yields U+FFFD — exactly like TextDecoder,
+	//so that "count the characters" never crashes on someone else's data. Whoever needs the
+	//error position, not the replacement, calls badn().
+	*_u8points(units) {
+		let need = 0, cp = 0, min = 0;
+		for (const b of units) {
+			if (need !== 0 && (b & 0xc0) !== 0x80) { yield 0xfffd; need = 0; } //cut off mid-sequence
+			if (need === 0) {
+				if (b < 0x80) yield b;
+				else if (b < 0xc2) yield 0xfffd; //continuation without a lead, or overlong start
+				else if (b < 0xe0) { cp = b & 0x1f; need = 1; min = 0x80; }
+				else if (b < 0xf0) { cp = b & 0x0f; need = 2; min = 0x800; }
+				else if (b < 0xf5) { cp = b & 0x07; need = 3; min = 0x10000; }
+				else yield 0xfffd;
+			} else {
+				cp = (cp << 6) | (b & 0x3f);
+				if (--need === 0) yield (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? 0xfffd : cp;
+			}
+		}
+		if (need) yield 0xfffd; //truncated at end of buffer
+	}
+
+	//utf-8 right to left. Continuations arrive in reverse order, so the first one seen is
+	//the LOWEST bits. Three local variables instead of an array.
+	*_ru8points(runits) {
+		let c1 = 0, c2 = 0, c3 = 0, n = 0;
+		for (const b of runits) {
+			if ((b & 0xc0) === 0x80) {
+				if (n === 3) { yield 0xfffd; n = 0; }
+				if (n === 0) c1 = b & 0x3f; else if (n === 1) c2 = b & 0x3f; else c3 = b & 0x3f;
+				n++;
+				continue;
+			}
+			if (b < 0x80) { if (n) { yield 0xfffd; n = 0; } yield b; continue; }
+			let cp = -1, min = 0;
+			if (n === 1 && b >= 0xc2 && b < 0xe0) { cp = ((b & 0x1f) << 6) | c1; min = 0x80; }
+			else if (n === 2 && b >= 0xe0 && b < 0xf0) { cp = ((b & 0x0f) << 12) | (c2 << 6) | c1; min = 0x800; }
+			else if (n === 3 && b >= 0xf0 && b < 0xf5) { cp = ((b & 0x07) << 18) | (c3 << 12) | (c2 << 6) | c1; min = 0x10000; }
+			n = 0;
+			yield (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? 0xfffd : cp;
+		}
+		if (n) yield 0xfffd;
+	}
+
+	//code points of the source, whatever it is. The branch on dec is taken ONCE, before the loop.
+	*_cps(src, adp) {
+		if (adp.dec === 1) yield* this._u8points(this._units(src, adp));
+		else if (adp.dec === 2) yield* this._units(src, adp);
+		else yield* this._points(this._units(src, adp));
+	}
+
+	*_rcps(src, adp) {
+		if (adp.dec === 1) yield* this._ru8points(this._runits(src, adp));
+		else if (adp.dec === 2) yield* this._runits(src, adp);
+		else yield* this._rpoints(this._runits(src, adp));
+	}
+
+	//INDICES of the start of each code point, in source units (point 8).
+	//Needed where the answer is a position in the source data, not the character itself:
+	//wgram, whas, _graph, wcut. The value at an index is fetched via _at.
+	*_pointn(src, adp) {
+		const size = adp.size(src);
+		if (adp.dec === 1) {
+			//in utf-8 the start of a character is any byte other than a continuation. Broken bytes
+			//are honestly counted as separate positions, just like in _u8points.
+			for (let i = 0; i < size; i++) if ((adp.at(src, i) & 0xc0) !== 0x80) yield i;
+			return;
+		}
+		if (adp.dec === 2) { for (let i = 0; i < size; i++) yield i; return; }
+		for (let i = 0; i < size; i++) {
+			yield i;
+			const u = adp.at(src, i);
+			if (u >= 0xd800 && u <= 0xdbff && i + 1 < size) {
+				const l = adp.at(src, i + 1);
+				if (l >= 0xdc00 && l <= 0xdfff) i++;
+			}
+		}
+	}
+
+	//the code point starting at position i. Companion to _pointn: index -> value (point 8).
+	_at(src, adp, i) {
+		const size = adp.size(src);
+		if (i < 0 || i >= size) return -1;
+		if (adp.dec === 2) return adp.at(src, i);
+		if (adp.dec === 0) {
+			const u = adp.at(src, i);
+			if (u >= 0xd800 && u <= 0xdbff && i + 1 < size) {
+				const l = adp.at(src, i + 1);
+				if (l >= 0xdc00 && l <= 0xdfff) return (u - 0xd800) * 0x400 + l - 0xdc00 + 0x10000;
+			}
+			return u;
+		}
+		const b = adp.at(src, i);
+		if (b < 0x80) return b;
+		let need, cp, min;
+		if (b < 0xc2) return 0xfffd;
+		else if (b < 0xe0) { cp = b & 0x1f; need = 1; min = 0x80; }
+		else if (b < 0xf0) { cp = b & 0x0f; need = 2; min = 0x800; }
+		else if (b < 0xf5) { cp = b & 0x07; need = 3; min = 0x10000; }
+		else return 0xfffd;
+		if (i + need >= size) return 0xfffd; //sequence does not fit in the buffer
+		for (let k = 1; k <= need; k++) {
+			const c = adp.at(src, i + k);
+			if ((c & 0xc0) !== 0x80) return 0xfffd;
+			cp = (cp << 6) | (c & 0x3f);
+		}
+		return (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) ? 0xfffd : cp;
+	}
+
+	//--- 0.3 transducers (take a stream of numbers, return a stream of numbers) ---
+
+	//deduplication. Set<number>. Returns only first occurrences.
+	//This is exactly what replaces the idiom "str.lastIndexOf(c) === i" — that one is O(n^2)
+	//and not lazy, whereas Set.add in a loop is O(n) and lets you bail mid-string.
+	*_uniq(nums, max = Infinity) {
+		const seen = new Set();
+		for (const n of nums) {
+			if (seen.has(n)) continue;
+			seen.add(n);
+			yield n;
+			if (seen.size >= max) return;
+		}
+	}
+
+	//filter by a number->boolean predicate. Placed BEFORE _uniq: fewer Set insertions.
+	*_where(nums, test) {
+		for (const n of nums) if (test(n)) yield n;
+	}
+
+	//number->number transform (ichar, ifind: case folding before comparison).
+	*_map(nums, fn) {
+		for (const n of nums) yield fn(n);
+	}
+
+	//count limit. A separate link so max doesn't get smeared across every method.
+	*_take(nums, max) {
+		if (max === Infinity) { yield* nums; return; }
+		let i = 0;
+		for (const n of nums) {
+			yield n;
+			if (++i >= max) return;
+		}
+	}
+
+	//sliding window of size n. A ring buffer Int32Array(n) is allocated once per call,
+	//not per window. mode — which projection of the window is needed (point 8):
+	//  0 — ordinal index of the window start
+	//  1 — rolling hash of the contents (Rabin-Karp, next from previous in O(1))
+	//  2 — value at the window start (needed when the input is a stream of INDICES)
+	//Base for n-grams, hash, and n-gram entropy.
+	*_win(nums, n, mode = 0) {
+		const ring = new Int32Array(n);
+		//M — a prime < 2^30, so that h*B and out*Bp are guaranteed to fit in double precision
+		const M = 1000000007, B = 131;
+		let bp = 1;
+		if (mode === 1) for (let k = 1; k < n; k++) bp = (bp * B) % M;
+		let i = 0, h = 0;
+		for (const v of nums) {
+			const slot = i % n;
+			const out = ring[slot];
+			ring[slot] = v;
+			if (mode === 1) {
+				h = i < n ? (h * B + v) % M : ((h - out * bp) % M * B + v) % M;
+				if (h < 0) h += M;
+			}
+			i++;
+			if (i < n) continue;
+			if (mode === 0) yield i - n;
+			else if (mode === 1) yield h;
+			else yield ring[i % n];
+		}
+	}
+
+	//--- 0.4 terminals (fold a stream into a number) ---
+
+	//count the stream to the end. One method for len/ulen/glen/wlen — the counters themselves
+	//differ only in which stream is fed to it.
+	_count(nums) {
+		let n = 0;
+		for (const _ of nums) n++;
+		return n;
+	}
+
+	//frequencies. The one place in the library where allocation is unavoidable and deliberate:
+	//entropy needs all the counters at once, it can't be computed lazily.
+	//For the BMP — a lazily growing Int32Array indexed by code point (direct indexing,
+	//no hashing); for astral and for n-gram hashes — a Map. A hybrid, not a single Map,
+	//because 95% of real inputs fit entirely in the first few hundred array cells.
+	_freq(nums) {
+		let arr = new Int32Array(256), map = null, total = 0, top = -1;
+		for (const n of nums) {
+			total++;
+			if (n >= 0 && n < 0x10000) {
+				if (n >= arr.length) {
+					let cap = arr.length;
+					while (cap <= n) cap *= 2;
+					const a = new Int32Array(cap > 0x10000 ? 0x10000 : cap);
+					a.set(arr);
+					arr = a;
+				}
+				arr[n]++;
+				if (n > top) top = n;
+			} else {
+				if (map === null) map = new Map();
+				map.set(n, (map.get(n) || 0) + 1);
+			}
+		}
+		return { arr, top, map, total };
+	}
+
+	//THE ONE point where a number becomes a string.
+	//cp < 0x10000 -> fromCharCode (0 alloc, v8 cache); otherwise fromCodePoint (alloc unavoidable).
+	*_emit(nums) {
+		for (const n of nums) yield n < 0x10000 ? String.fromCharCode(n) : String.fromCodePoint(n);
+	}
+
+	//priming (point 6): cross the barrier so that validation inside the generator fires
+	//synchronously, in the caller's stack, and not at some later point in the consumer's.
+	_prime(g) {
+		g.next();
+		return g;
+	}
+
+	//max validation. A separate method because it is identical across two dozen methods
+	//and must not drift apart.
+	_max(max) {
+		if (typeof max !== 'number' || Number.isNaN(max)) throw new TypeError('str-im: max must be a number');
+		if (max < 1) throw new RangeError(`str-im: max must be >= 1, got ${max}`);
+		return max;
+	}
+
+	//--- 0.5 tables and classification (point 10) ---
+
+	//base64-VLQ -> Int32Array. arity: 2 — ranges [s,e], 3 — ranges with a value
+	//[s,e,v], 0 — a map [from,to] with zigzag on the second number.
+	_decode(s, arity) {
+		//first pass — only count how many numbers there are, so the Int32Array is the exact
+		//size and needs neither to grow nor to be trimmed
+		let cnt = 0;
+		for (let i = 0; i < s.length; i++) if ((B64I[s.charCodeAt(i)] & 32) === 0) cnt++;
+		const out = new Int32Array(cnt);
+		let k = 0, acc = 0, shift = 1;
+		for (let i = 0; i < s.length; i++) {
+			const d = B64I[s.charCodeAt(i)];
+			acc += (d & 31) * shift;
+			if (d & 32) { shift *= 32; continue; }
+			out[k++] = acc;
+			acc = 0;
+			shift = 1;
+		}
+		//deltas -> absolute values
+		if (arity === 0) {
+			let prev = 0;
+			for (let i = 0; i < out.length; i += 2) {
+				const from = prev + out[i];
+				const z = out[i + 1];
+				out[i] = from;
+				out[i + 1] = from + (z & 1 ? -(z >>> 1) : z >>> 1);
+				prev = from;
+			}
+		} else {
+			let prev = -1;
+			for (let i = 0; i < out.length; i += arity) {
+				const st = prev + out[i] + 1;
+				const en = st + out[i + 1];
+				out[i] = st;
+				out[i + 1] = en;
+				prev = en;
+			}
+		}
+		return out;
+	}
+
+	//lazy range table by name (Lu, Ll, L, M, Nd, P, S, WS, EP, GCB, SCRIPT...).
+	//Materialized on first access and lives to the end of the process: the table is immutable,
+	//there is no point recreating it, and an Int32Array of a few hundred ranges is a few KB.
+	_class(name) {
+		const t = TABS[name];
+		if (t !== undefined) return t;
+		const raw = T[name];
+		if (raw === undefined) throw new TypeError(`str-im: no table '${name}'`);
+		return (TABS[name] = this._decode(raw, name === 'FOLD' ? 0 : (name === 'SCRIPT' || name === 'GCB') ? 3 : 2));
+	}
+
+	//binary search over [start,end] pairs. Returns the pair index or -1.
+	//This is what replaces /\p{...}/u.test(String.fromCodePoint(cp)) in the hot loop.
+	_find(tab, cp, arity) {
+		let lo = 0, hi = tab.length / arity - 1;
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1, k = mid * arity;
+			if (cp < tab[k]) hi = mid - 1;
+			else if (cp > tab[k + 1]) lo = mid + 1;
+			else return k;
+		}
+		return -1;
+	}
+
+	//does cp belong to class name
+	_is(name, cp) {
+		return this._find(this._class(name), cp, 2) >= 0;
+	}
+
+	//the script of a code point -> numeric id (0 — Unknown, including the Private Use Area).
+	//The same range table, only the value is not boolean but an id. scr and mix grow from here.
+	_script(cp) {
+		const tab = this._class('SCRIPT');
+		const k = this._find(tab, cp, 3);
+		return k < 0 ? 0 : tab[k + 2];
+	}
+
+	//script name by id. The flip side of _script: outward we return a name, inside we run numbers.
+	_scriptName(id) {
+		return id === 0 ? 'Unknown' : T.SCRIPTS[id - 1];
+	}
+
+	//width in columns: 0 (combining, invisible), 1 (ordinary), 2 (wide CJK, emoji).
+	//Zero width is taken from GCB, not from a separate table: Extend and Control are
+	//exactly what takes no space, and duplicating them in a list would be a lie about
+	//the size of the tables.
+	_width(cp) {
+		if (cp === 0) return 0;
+		const g = this._gcb(cp) & 15;
+		if (g === GCB.EXTEND || g === GCB.CTRL || g === GCB.CR || g === GCB.LF || g === GCB.ZWJ) return 0;
+		if (g === GCB.HV || g === GCB.HT) return 0; //Hangul V/T are drawn inside the syllable
+		return this._find(this._class('WIDE'), cp, 2) >= 0 ? 2 : 1;
+	}
+
+	//width of one grapheme cluster from its first code point. Emoji presentation widens a
+	//narrow pictograph (☺ + VS16 U+FE0F → 2), and a regional-indicator pair is one flag (2).
+	_clusterw(base, cps) {
+		const w = this._width(base);
+		if (w !== 1) return w;
+		if (cps > 1 && (this._gcb(base) & 15) === GCB.RI) return 2;
+		return w;
+	}
+	//display width of a run of code points, cluster by cluster (UAX #29 boundaries, as _graph).
+	//One state machine for dlen and both wraps, so a ZWJ sequence is one glyph everywhere.
+	_cpsw(cps) {
+		let w = 0, prev = -1, ri = 0, pict = false, base = -1, n = 0, vs = false;
+		const flush = () => {
+			if (base < 0) return;
+			const cw = this._clusterw(base, n);
+			w += cw === 1 && vs && (this._gcb(base) & 16) ? 2 : cw;
+		};
+		for (const cp of cps) {
+			const raw = this._gcb(cp), cls = raw & 15;
+			if (prev < 0 || this._gbreak(prev, cls, ri, pict, (raw & 16) !== 0)) { flush(); base = cp; n = 0; vs = false; }
+			if (cp === 0xfe0f) vs = true;
+			n++;
+			ri = cls === GCB.RI ? ri + 1 : 0;
+			if (raw & 16) pict = true;
+			else if (cls !== GCB.EXTEND && cls !== GCB.ZWJ) pict = false;
+			prev = cls;
+		}
+		flush();
+		return w;
+	}
+
+	//case folding (simple case folding). By table, not via toLowerCase: the latter needs
+	//a string. Needed by ichar, ifind and skel.
+	_fold(cp) {
+		const tab = this._class('FOLD');
+		let lo = 0, hi = tab.length / 2 - 1;
+		while (lo <= hi) {
+			const mid = (lo + hi) >> 1, k = mid * 2;
+			if (cp < tab[k]) hi = mid - 1;
+			else if (cp > tab[k]) lo = mid + 1;
+			else return tab[k + 1];
+		}
+		return cp;
+	}
+
+	//how many bytes a code point takes in utf-8. Pure range arithmetic, no encoding.
+	//Base for blen and bcut.
+	_cplen(cp) {
+		return cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+	}
+
+	//grapheme cluster break class + bit 16 (Extended_Pictographic).
+	//Hangul AC00..D7A3 is computed arithmetically, not by table: 11172 syllables would give
+	//~800 ranges for the sake of one modulo.
+	_gcb(cp) {
+		if (cp >= 0xac00 && cp <= 0xd7a3) return (cp - 0xac00) % 28 === 0 ? GCB.LV : GCB.LVT;
+		const tab = this._class('GCB');
+		const k = this._find(tab, cp, 3);
+		return k < 0 ? GCB.OTHER : tab[k + 2];
+	}
+
+	//alphabets for vowels/consonants. They can't be expressed via Unicode: this is a property
+	//of the language, not of the character. Stored as Set<number> of code points.
+	//By default — Latin + Cyrillic. y/й/ы/ь are contentious, moved into a separate
+	//'semivowel' set so the user decides where to put them.
+	static alphabet(name, vowels, consonants) {
+		if (typeof name !== 'string') throw new TypeError('str-im: alphabet(name, vowels, consonants) — name must be a string');
+		if (vowels === undefined && consonants === undefined) {
+			const a = ALPHA.get(name);
+			if (!a) throw new NotFound(`alphabet '${name}'`);
+			return a;
+		}
+		const set = (s) => {
+			const out = new Set();
+			for (const ch of String(s ?? '')) out.add(ch.codePointAt(0));
+			return out;
+		};
+		const a = Object.freeze({ v: set(vowels), c: set(consonants) });
+		ALPHA.set(name, a);
+		return a;
+	}
+
+	//the active alphabet. A separate method so a subclass can switch language with a single
+	//override, without touching vchar/cchar (point 11).
+	_alphabet() {
+		return ALPHA.get('default');
+	}
+
+	//--- 0.6 automata ---
+
+	//boundaries of runs of identical elements. THE CORE of the whole cons family and flat.
+	//State is one number (the previous value), memory O(1) regardless of input length.
+	//mode (point 8): 0 — start index of the run, 1 — run value, 2 — run length.
+	//That is why cons/consc/consg/flat/style contain no logic of their own at all.
+	*_runs(nums, mode = 0) {
+		let prev = 0, start = 0, i = 0;
+		for (const n of nums) {
+			if (i === 0) prev = n;
+			else if (n !== prev) {
+				yield mode === 0 ? start : mode === 1 ? prev : i - start;
+				prev = n;
+				start = i;
+			}
+			i++;
+		}
+		if (i > 0) yield mode === 0 ? start : mode === 1 ? prev : i - start;
+	}
+
+	//grapheme cluster boundaries per UAX #29. Yields INDICES IN SOURCE UNITS
+	//(point 8): 0, the start of each next cluster, and size at the end as the closing
+	//boundary. Cluster i = [b(i), b(i+1)). Base for glen, gchar, dlen, wcut and wrap.
+	//
+	//Rules: GB3 CR×LF, GB4/5 break around Control, GB6-8 Hangul, GB9 ×Extend,
+	//GB9a ×SpacingMark, GB9b Prepend×, GB11 emoji ZWJ emoji, GB12/13 pairs of
+	//regional indicators, otherwise GB999 break.
+	*_graph(src, adp) {
+		const size = adp.size(src);
+		if (size === 0) return;
+		let prev = -1, ri = 0, pict = false, first = true;
+		for (const i of this._pointn(src, adp)) {
+			const raw = this._gcb(this._at(src, adp, i));
+			const cls = raw & 15;
+			if (first) {
+				yield 0;
+				first = false;
+			} else if (this._gbreak(prev, cls, ri, pict, (raw & 16) !== 0)) {
+				yield i;
+			}
+			//state for GB12/13: length of the current chain of regional indicators
+			ri = cls === GCB.RI ? ri + 1 : 0;
+			//state for GB11: "saw a pictograph, then only Extend, then ZWJ"
+			if (raw & 16) pict = true;
+			else if (cls !== GCB.EXTEND && cls !== GCB.ZWJ) pict = false;
+			prev = cls;
+		}
+		yield size;
+	}
+
+	//whether to break between class a and class b. Extracted from _graph as a separate method
+	//so the rules can be overridden (point 11) — e.g. to glue emoji tags together.
+	//pict: the cluster so far is pictograph Extend* ZWJ; bpict: b is Extended_Pictographic.
+	_gbreak(a, b, ri, pict, bpict) {
+		if (a === GCB.CR && b === GCB.LF) return false; //GB3
+		if (a === GCB.CTRL || a === GCB.CR || a === GCB.LF) return true; //GB4
+		if (b === GCB.CTRL || b === GCB.CR || b === GCB.LF) return true; //GB5
+		if (a === GCB.HL && (b === GCB.HL || b === GCB.HV || b === GCB.LV || b === GCB.LVT)) return false; //GB6
+		if ((a === GCB.LV || a === GCB.HV) && (b === GCB.HV || b === GCB.HT)) return false; //GB7
+		if ((a === GCB.LVT || a === GCB.HT) && b === GCB.HT) return false; //GB8
+		if (b === GCB.EXTEND || b === GCB.ZWJ) return false; //GB9
+		if (b === GCB.SPACING) return false; //GB9a
+		if (a === GCB.PREPEND) return false; //GB9b
+		if (a === GCB.ZWJ && pict && bpict) return false; //GB11 — ExtPict Extend* ZWJ × ExtPict, nothing else
+		if (a === GCB.RI && b === GCB.RI && ri % 2 === 1) return false; //GB12/13
+		return true; //GB999
+	}
+
+	//normalize a needle set to an array of Int32Array units. Accepts a string, a number
+	//(code point), or an iterable of those. dec — the SOURCE's decoding (point 4): the
+	//automaton runs over raw source units, so a needle must be spelled in the same units —
+	//utf-16 code units for a string, utf-8 bytes for a buffer, code points for an array.
+	//Folding is a code-unit / code-point transform and has no meaning on bytes (see _gfind).
+	_needles(target, fold, dec = 0) {
+		const list = [];
+		const one = (t) => {
+			if (typeof t === 'number') t = String.fromCodePoint(t);
+			if (typeof t !== 'string') throw new TypeError('str-im: a needle must be a string or a code point');
+			if (t.length === 0) return; //an empty needle would match everywhere and hang the automaton
+			let a;
+			if (dec === 1) a = Int32Array.from(U8ENC.encode(t));
+			else if (dec === 2) a = Int32Array.from(t, (c) => fold ? this._fold(c.codePointAt(0)) : c.codePointAt(0));
+			else {
+				a = new Int32Array(t.length);
+				for (let i = 0; i < t.length; i++) a[i] = fold ? this._fold(t.charCodeAt(i)) : t.charCodeAt(i);
+			}
+			list.push(a);
+		};
+		if (typeof target === 'string' || typeof target === 'number') one(target);
+		else if (target && typeof target[Symbol.iterator] === 'function') for (const t of target) one(t);
+		else throw new TypeError('str-im: target must be a string, a code point, or an iterable of them');
+		if (list.length === 0) throw new TypeError('str-im: empty needle set');
+		return list;
+	}
+
+	//Aho-Corasick: one pass over the input, searching all needles of the set at once.
+	//Built once per set and CACHED by it, because the same set is almost always used in a
+	//loop over many strings.
+	//Storage — flat Int32Array: a tree of objects would allocate per node and destroy all
+	//the savings. Transitions are kept sorted by character and searched by binary search —
+	//that is O(log k) per step without a 64K string per node.
+	//The core for find, lfind, ifind, omit, omitn, clear, split, splitn.
+	//For a single needle the automaton degenerates into KMP, no separate code needed.
+	_ac(needles) {
+		//cache key — the needles themselves, as decimal units with ',' inside a needle and ';'
+		//after it. Both separators are outside the digit alphabet, so the key is injective:
+		//['a', 'b'] and ['a b'] MUST NOT share an automaton (a raw-character key with a space
+		//separator once let them, and the second call silently got the first one's matches).
+		let key = '';
+		for (const n of needles) key += n.join(',') + ';';
+		const hit = ACS.get(key);
+		if (hit) { ACS.delete(key); ACS.set(key, hit); return hit; } //LRU: refresh
+		//--- build the trie on temporary Maps (build stage only) ---
+		const kids = [new Map()];
+		const len = [0];
+		let maxLen = 0;
+		for (const n of needles) {
+			let node = 0;
+			for (let i = 0; i < n.length; i++) {
+				const ch = n[i];
+				let nxt = kids[node].get(ch);
+				if (nxt === undefined) {
+					nxt = kids.length;
+					kids.push(new Map());
+					len.push(0);
+					kids[node].set(ch, nxt);
+				}
+				node = nxt;
+			}
+			if (n.length > len[node]) len[node] = n.length;
+			if (n.length > maxLen) maxLen = n.length;
+		}
+		const n = kids.length;
+		const fail = new Int32Array(n);
+		const out = new Int32Array(n); //length of the needle ending here; 0 — none ends here
+		const outNext = new Int32Array(n).fill(-1); //chain of shorter matches
+		for (let i = 0; i < n; i++) out[i] = len[i];
+		//--- BFS: fail links ---
+		const queue = new Int32Array(n);
+		let qh = 0, qt = 0;
+		for (const [, v] of kids[0]) { fail[v] = 0; queue[qt++] = v; }
+		while (qh < qt) {
+			const u = queue[qh++];
+			outNext[u] = out[fail[u]] ? fail[u] : outNext[fail[u]];
+			for (const [ch, v] of kids[u]) {
+				let f = fail[u];
+				for (;;) {
+					const t = kids[f].get(ch);
+					if (t !== undefined) { fail[v] = t; break; }
+					if (f === 0) { fail[v] = 0; break; }
+					f = fail[f];
+				}
+				queue[qt++] = v;
+			}
+		}
+		//--- flatten: Map -> three Int32Array, transitions sorted by character ---
+		let total = 0;
+		for (let i = 0; i < n; i++) total += kids[i].size;
+		const start = new Int32Array(n + 1);
+		const chars = new Int32Array(total);
+		const nodes = new Int32Array(total);
+		let k = 0;
+		for (let i = 0; i < n; i++) {
+			start[i] = k;
+			const pairs = [...kids[i].entries()].sort((a, b) => a[0] - b[0]);
+			for (const [ch, v] of pairs) { chars[k] = ch; nodes[k] = v; k++; }
+		}
+		start[n] = k;
+		const ac = Object.freeze({ start, chars, nodes, fail, out, outNext, maxLen });
+		if (ACS.size >= AC_MAX) ACS.delete(ACS.keys().next().value);
+		ACS.set(key, ac);
+		return ac;
+	}
+
+	//one automaton step: from node `node` on character ch. Descend the fail links until
+	//a transition is found or we hit the root.
+	_step(ac, node, ch) {
+		for (;;) {
+			const lo0 = ac.start[node], hi0 = ac.start[node + 1];
+			let lo = lo0, hi = hi0 - 1;
+			while (lo <= hi) {
+				const mid = (lo + hi) >> 1, c = ac.chars[mid];
+				if (ch < c) hi = mid - 1;
+				else if (ch > c) lo = mid + 1;
+				else return ac.nodes[mid];
+			}
+			if (node === 0) return 0;
+			node = ac.fail[node];
+		}
+	}
+
+	//ALL matches, including nested and overlapping.
+	//mode: 0 — start index, 1 — end index (exclusive), 2 — needle length.
+	//Indices are in source units, because the automaton runs over code units.
+	*_hits(src, adp, ac, mode = 0) {
+		const size = adp.size(src);
+		let node = 0;
+		for (let i = 0; i < size; i++) {
+			node = this._step(ac, node, adp.at(src, i));
+			for (let o = ac.out[node] ? node : ac.outNext[node]; o >= 0; o = ac.outNext[o]) {
+				const l = ac.out[o];
+				yield mode === 0 ? i + 1 - l : mode === 1 ? i + 1 : l;
+			}
+		}
+	}
+
+	//the GAPS between matches — a flat stream of boundaries (point 8):
+	//start0, end0, start1, end1, ... Matches are taken non-nested and left to right
+	//(leftmost-longest), because for "drop" and "cut" there is no other way:
+	//two overlapping matches cannot be removed at once.
+	//This single generator underlies omit, omitn, clear, split and splitn.
+	*_seg(src, adp, ac) {
+		const size = adp.size(src);
+		let node = 0, gap = 0;
+		for (let i = 0; i < size; i++) {
+			node = this._step(ac, node, adp.at(src, i));
+			//the longest match ending here and not reaching into the previous cut
+			let best = 0;
+			for (let o = ac.out[node] ? node : ac.outNext[node]; o >= 0; o = ac.outNext[o]) {
+				const l = ac.out[o];
+				if (l > best && i + 1 - l >= gap) best = l;
+			}
+			if (best === 0) continue;
+			yield gap;
+			yield i + 1 - best;
+			gap = i + 1;
+			node = 0; //after a cut we restart matching — matches don't overlap
+		}
+		yield gap;
+		yield size;
+	}
+
+	//quote and escape automaton: yields a bit mask for each position.
+	//Base for pair, pairb, quote-respecting split and unesc.
+	//Bits: 1 — position inside quotes, 2 — the quote itself, 4 — an escaped literal,
+	//8 — the escape character. One number per position, no allocations.
+	*_quote(units, opts) {
+		const q = opts?.quotes ?? '"\'';
+		const e = opts?.esc ?? '\\';
+		const nest = opts?.nest === true;
+		const qs = new Set();
+		for (const ch of q) qs.add(ch.codePointAt(0));
+		const ec = e === '' || e == null ? -1 : e.codePointAt(0);
+		let open = -1, depth = 0, esc = false;
+		for (const u of units) {
+			if (esc) { esc = false; yield 4 | (depth > 0 ? 1 : 0); continue; }
+			if (u === ec) { esc = true; yield 8 | (depth > 0 ? 1 : 0); continue; }
+			if (qs.has(u)) {
+				if (depth === 0) { open = u; depth = 1; yield 2; continue; }
+				if (u === open) {
+					if (nest) { depth--; yield depth === 0 ? 2 : 3; continue; }
+					depth = 0;
+					yield 2;
+					continue;
+				}
+				//a foreign quote inside one's own — an ordinary character, not a boundary
+				yield 1;
+				continue;
+			}
+			if (nest && depth > 0 && u === open) { depth++; yield 3; continue; }
+			yield depth > 0 ? 1 : 0;
+		}
+	}
+
+	//--- 0.7 argument parsing ---
+
+	//parse the target argument for the substr family.
+	//ONE method for all four, otherwise divergence is inevitable (see the starts/ends history).
+	//Rule: target is a string => search; target is a number => it is already a position.
+	//You must check typeof, NOT target?.length > 0: the latter matches any object with a
+	//length field, and it silently drifts into indexOf and fails as "not found" instead of TypeError.
+	//An empty string is a valid target, it matches at position 0, not an error.
+	_target(str, target, last) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (typeof target === 'number') {
+			if (!Number.isInteger(target)) throw new TypeError(`str-im: a numeric target must be an integer, got ${target}`);
+			if (target < 0 || target > str.length) throw new RangeError(`str-im: position ${target} out of range 0..${str.length}`);
+			return target;
+		}
+		if (typeof target !== 'string') throw new TypeError(`str-im: target must be a string or a position, got ${typeof target}`);
+		const i = last ? str.lastIndexOf(target) : str.indexOf(target);
+		if (i < 0) throw new NotFound(JSON.stringify(target));
+		return i;
+	}
+
+	//offset check. NaN, non-number, negative — all TypeError/RangeError.
+	//A negative offset must throw: substring silently swaps its arguments when start > end,
+	//so substr(s,'h',-1) would return the text BEFORE the target. A silently wrong result
+	//is worse than an exception. For the same reason we cut with slice, not substring.
+	_offset(offset) {
+		if (typeof offset !== 'number' || Number.isNaN(offset)) throw new TypeError('str-im: offset must be a number');
+		if (offset < 0) throw new RangeError(`str-im: offset must be >= 0, got ${offset}`);
+		if (offset !== Infinity && !Number.isInteger(offset)) throw new TypeError(`str-im: offset must be an integer, got ${offset}`);
+		return offset;
+	}
+
+	//length comparison. The numeric branch of starts/ends/contains is exactly this,
+	//and it is identical for all three: it has nothing to do with "starts"/"ends"/"contains".
+	_lencmp(str, n) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (!Number.isInteger(n) || n < 0) throw new RangeError(`str-im: length must be an integer >= 0, got ${n}`);
+		return str.length === n ? -1 : str.length > n ? 1 : 0;
+	}
+
+
+	//=========================================================================
+	//=== 1. SLICES RELATIVE TO A TARGET
+	//=== l = last (search from the end), b = back (take the piece BEFORE the target).
+	//=========================================================================
+
+	//target length in code units: a numeric target is a position, its "length" is 0.
+	_tlen(target) { return typeof target === 'number' ? 0 : target.length; }
+
+	//the piece AFTER the occurrence, of length offset. slice itself clamps the tail and Infinity.
+	substr(str, target, offset = Infinity) {
+		offset = this._offset(offset);
+		const start = this._target(str, target, false) + this._tlen(target);
+		return str.slice(start, start + offset);
+	}
+	lsubstr(str, target, offset = Infinity) {
+		offset = this._offset(offset);
+		const start = this._target(str, target, true) + this._tlen(target);
+		return str.slice(start, start + offset);
+	}
+	//the piece BEFORE the occurrence. end = target position; start is clamped to zero.
+	substrb(str, target, offset = Infinity) {
+		offset = this._offset(offset);
+		const end = this._target(str, target, false);
+		return str.slice(offset === Infinity ? 0 : Math.max(0, end - offset), end);
+	}
+	lsubstrb(str, target, offset = Infinity) {
+		offset = this._offset(offset);
+		const end = this._target(str, target, true);
+		return str.slice(offset === Infinity ? 0 : Math.max(0, end - offset), end);
+	}
+
+
+	//=========================================================================
+	//=== 2. PREDICATES. Return 0 / 1 / -1 (point 5). Numeric target — shared _lencmp.
+	//=========================================================================
+
+	//shared type check for the string branch of the predicates
+	_pstr(str, target) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (typeof target !== 'string') throw new TypeError(`str-im: target must be a string or a number, got ${typeof target}`);
+	}
+	//full match first, otherwise it drowns in startsWith/endsWith/includes.
+	starts(str, target) {
+		if (typeof target === 'number') return this._lencmp(str, target);
+		this._pstr(str, target);
+		return str === target ? -1 : str.startsWith(target) ? 1 : 0;
+	}
+	ends(str, target) {
+		if (typeof target === 'number') return this._lencmp(str, target);
+		this._pstr(str, target);
+		return str === target ? -1 : str.endsWith(target) ? 1 : 0;
+	}
+	contains(str, target) {
+		if (typeof target === 'number') return this._lencmp(str, target);
+		this._pstr(str, target);
+		return str === target ? -1 : str.includes(target) ? 1 : 0;
+	}
+
+
+	//=========================================================================
+	//=== 3. COUNTERS. Each is a _count/sum over its own stream, nothing is materialized.
+	//=========================================================================
+
+	//number of characters = code points. For a string .length coincides only on the BMP;
+	//the honest answer goes through the adapter, so it is correct for a utf-8 buffer too.
+	len(buf) { return this._count(this._cps(buf, this._adapter(buf))); }
+	//number of "wide" characters (cp >= 0x10000) — those that take a surrogate pair in utf-16.
+	//For a string this is exactly the number of surrogate pairs; subtract it from the length
+	//in code units (str.length) to get the length in code points in a single pass.
+	wlen(buf) {
+		const adp = this._adapter(buf);
+		return this._count(this._where(this._cps(buf, adp), (cp) => cp >= 0x10000));
+	}
+	//number of unique characters, without producing strings.
+	ulen(buf) { const adp = this._adapter(buf); return this._count(this._uniq(this._cps(buf, adp))); }
+	//how many bytes it takes in utf-8, without encoding. Already a utf-8 buffer — that is its length.
+	blen(buf) {
+		const adp = this._adapter(buf);
+		if (adp.dec === 1) return adp.size(buf);
+		let n = 0;
+		for (const cp of this._cps(buf, adp)) n += this._cplen(cp);
+		return n;
+	}
+	//number of grapheme clusters. _graph yields C starts + the closing boundary size,
+	//so the cluster count is exactly (number of boundaries − 1), and 0 on empty input.
+	glen(buf) {
+		const c = this._count(this._graph(buf, this._adapter(buf)));
+		return c === 0 ? 0 : c - 1;
+	}
+	//visual width in columns: width is taken for the cluster as a whole (by its base
+	//code point); combining marks inside give 0 and don't enter the sum; VS16 and flag
+	//pairs widen a cluster to 2 (see _cpsw).
+	dlen(buf) {
+		return this._cpsw(this._cps(buf, this._adapter(buf)));
+	}
+
+	//=========================================================================
+	//=== 4. DROPPING CHARACTERS. All three sit on _seg (leftmost-longest boundaries).
+	//=========================================================================
+
+	//step in source units from the start of a code point to the start of the next.
+	_adv(adp, cp) { return adp.dec === 1 ? this._cplen(cp) : (adp.dec === 0 && cp >= 0x10000 ? 2 : 1); }
+
+	//lazily yields the characters of str, skipping occurrences of omits. _seg yields a flat
+	//stream of boundaries keepStart,keepEnd,keepStart,keepEnd,...,size — we drop what's between.
+	omit(str, omits) { return this._prime(this._gomit(str, omits)); }
+	*_gomit(str, omits) {
+		const adp = this._adapter(str);
+		const ac = this._ac(this._needles(omits, false, adp.dec));
+		yield; //barrier (point 6): validation of the source and needles has already happened
+		const seg = this._seg(str, adp, ac);
+		for (let s = seg.next(); !s.done; s = seg.next()) {
+			const e = seg.next();
+			if (e.done) break;
+			for (let i = s.value; i < e.value;) {
+				const cp = this._at(str, adp, i);
+				yield cp < 0x10000 ? String.fromCharCode(cp) : String.fromCodePoint(cp);
+				i += this._adv(adp, cp);
+			}
+		}
+	}
+	//the same, but yields the INDICES of the dropped characters. What's dropped lies between
+	//the keepEnd of one pair and the keepStart of the next.
+	omitn(str, omits) { return this._prime(this._gomitn(str, omits)); }
+	*_gomitn(str, omits) {
+		const adp = this._adapter(str);
+		const ac = this._ac(this._needles(omits, false, adp.dec));
+		yield;
+		const seg = this._seg(str, adp, ac);
+		let prevEnd = -1;
+		for (let s = seg.next(); !s.done; s = seg.next()) {
+			const e = seg.next();
+			if (e.done) break;
+			if (prevEnd >= 0) for (let i = prevEnd; i < s.value;) {
+				yield i;
+				i += this._adv(adp, this._at(str, adp, i));
+			}
+			prevEnd = e.value;
+		}
+	}
+	//non-lazy: a new string without omits. No match at all (_seg yielded a single pair
+	//[0,size)) -> return the original string by reference, building nothing.
+	clear(str, omits) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const adp = this._adapter(str);
+		const ac = this._ac(this._needles(omits, false, adp.dec));
+		const seg = this._seg(str, adp, ac);
+		const parts = [];
+		let pairs = 0;
+		for (let s = seg.next(); !s.done; s = seg.next()) {
+			const e = seg.next();
+			if (e.done) break;
+			pairs++;
+			if (e.value > s.value) parts.push(str.slice(s.value, e.value));
+		}
+		return pairs <= 1 ? str : parts.join('');
+	}
+
+
+	//=========================================================================
+	//=== 5. THE *char FAMILY — ITERATORS OF UNIQUE CHARACTERS
+	//=== Each is a composition source -> [map] -> [where] -> uniq -> emit.
+	//=== kind: 0 units L→R, 1 units R→L, 2 cps L→R, 3 cps R→L.
+	//=========================================================================
+
+	*_uchain(str, max, kind, map, test) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		yield; //barrier (point 6)
+		let s = kind === 0 ? this._units(str, adp)
+			: kind === 1 ? this._runits(str, adp)
+			: kind === 3 ? this._rcps(str, adp)
+			: this._cps(str, adp);
+		if (map) s = this._map(s, map);
+		if (test) s = this._where(s, test);
+		yield* this._emit(this._uniq(s, max));
+	}
+
+	char(str, max = Infinity) { return this._prime(this._uchain(str, max, 0, null, null)); }
+	wchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, null)); }
+	rchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 1, null, null)); }
+	//case-insensitive: folding BEFORE _uniq, so 'A' and 'a' collapse into one folded value.
+	ichar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, (cp) => this._fold(cp), null)); }
+	//vowels/consonants — membership in the active alphabet's Set (resolved once).
+	vchar(str, max = Infinity) { const a = this._alphabet(); return this._prime(this._uchain(str, max, 2, null, (cp) => a.v.has(cp))); }
+	cchar(str, max = Infinity) { const a = this._alphabet(); return this._prime(this._uchain(str, max, 2, null, (cp) => a.c.has(cp))); }
+	//class filters on \p{...} tables — a binary search instead of a regexp.
+	schar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('S', cp))); }
+	pchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('P', cp))); }
+	nchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('Nd', cp))); }
+	mchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('M', cp))); }
+	uchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('Lu', cp))); }
+	lchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('Ll', cp))); }
+	//invisible and control: \p{Cc} ∪ \p{Cf} (zero-width and bidi-override are entirely in Cf).
+	zchar(str, max = Infinity) { return this._prime(this._uchain(str, max, 2, null, (cp) => this._is('Cc', cp) || this._is('Cf', cp))); }
+	//unique grapheme clusters. The only family member with a multi-character element,
+	//so deduplication is by cluster CONTENT (a string key), not by a single number.
+	gchar(str, max = Infinity) { return this._prime(this._ggchar(str, max)); }
+	*_ggchar(str, max) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		yield;
+		const seen = new Set();
+		let prev = -1;
+		for (const b of this._graph(str, adp)) {
+			if (prev >= 0) {
+				const g = str.slice(prev, b);
+				if (!seen.has(g)) { seen.add(g); yield g; if (seen.size >= max) return; }
+			}
+			prev = b;
+		}
+	}
+
+
+	//=========================================================================
+	//=== 6. THE *cons FAMILY — CONSECUTIVE. All on _runs, except flat (it needs both
+	//=== the run value and length at once — per point 8 that is done by a direct pass).
+	//=========================================================================
+
+	//length of the first run from the left; on reaching max — Infinity (saturation, point 9).
+	consc(str, max = Infinity) { return this._consc(str, max, false); }
+	rconsc(str, max = Infinity) { return this._consc(str, max, true); }
+	_consc(str, max, rev) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		let prev = 0, i = 0;
+		for (const cp of rev ? this._rcps(str, adp) : this._cps(str, adp)) {
+			if (i === 0) prev = cp;
+			else if (cp !== prev) return i;
+			if (++i >= max) return Infinity;
+		}
+		return i;
+	}
+
+	//shared generator for cons/rcons (run character, mode 1) and consg/rconsg (length, mode 2).
+	*_gruns(str, max, rev, mode) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		yield;
+		let n = 0;
+		for (const v of this._runs(rev ? this._rcps(str, adp) : this._cps(str, adp), mode)) {
+			yield mode === 1 ? (v < 0x10000 ? String.fromCharCode(v) : String.fromCodePoint(v)) : v;
+			if (++n >= max) return;
+		}
+	}
+	cons(str, max = Infinity) { return this._prime(this._gruns(str, max, false, 1)); }
+	rcons(str, max = Infinity) { return this._prime(this._gruns(str, max, true, 1)); }
+	consg(str, max = Infinity) { return this._prime(this._gruns(str, max, false, 2)); }
+	rconsg(str, max = Infinity) { return this._prime(this._gruns(str, max, true, 2)); }
+
+	//runs, but a run on an already-seen character is skipped: 'aabbaa' -> a, b.
+	ucons(str, max = Infinity) { return this._prime(this._gucons(str, max, false)); }
+	urcons(str, max = Infinity) { return this._prime(this._gucons(str, max, true)); }
+	*_gucons(str, max, rev) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		yield;
+		const seen = new Set();
+		for (const v of this._runs(rev ? this._rcps(str, adp) : this._cps(str, adp), 1)) {
+			if (seen.has(v)) continue;
+			seen.add(v);
+			yield v < 0x10000 ? String.fromCharCode(v) : String.fromCodePoint(v);
+			if (seen.size >= max) return;
+		}
+	}
+
+	//collapse repeats: 'aaabbb' -> 'ab'. keep — how many repeats to keep.
+	//chars — an optional set (collapse only its characters). Collapsed nothing
+	//-> the original string by reference. The run value and length are needed together,
+	//so the pass is its own, not through a single _runs projection (point 8).
+	flat(str, chars, keep = 1) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		keep = this._max(keep);
+		const adp = this._adapter(str);
+		let set = null;
+		if (chars != null) { set = new Set(); for (const ch of String(chars)) set.add(ch.codePointAt(0)); }
+		const out = [];
+		let changed = false, prev = -1, run = 0;
+		const flush = () => {
+			if (prev < 0) return;
+			const n = (set === null || set.has(prev)) ? Math.min(run, keep) : run;
+			if (n < run) changed = true;
+			const ch = prev < 0x10000 ? String.fromCharCode(prev) : String.fromCodePoint(prev);
+			for (let k = 0; k < n; k++) out.push(ch);
+		};
+		for (const cp of this._cps(str, adp)) {
+			if (prev < 0 || cp !== prev) { flush(); prev = cp; run = 1; }
+			else run++;
+		}
+		flush();
+		return changed ? out.join('') : str;
+	}
+
+	//=========================================================================
+	//=== 7. ACCESS BY TARGET
+	//=========================================================================
+
+	//has(str,+n)/has(str,-n) — code unit by index (from the end for -n), out of range -> undefined.
+	//has(str,char) — the character itself if it is present in the string, else undefined.
+	has(str, target) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (typeof target === 'number') {
+			if (!Number.isInteger(target)) throw new TypeError(`str-im: a numeric index must be an integer, got ${target}`);
+			const i = target < 0 ? str.length + target : target;
+			return i < 0 || i >= str.length ? undefined : str[i];
+		}
+		if (typeof target !== 'string') throw new TypeError(`str-im: target must be an index or a character, got ${typeof target}`);
+		return str.includes(target) ? target : undefined;
+	}
+	//the same, but indexed in code points; a negative index means a pass from the end (_rcps).
+	whas(str, target) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (typeof target === 'number') {
+			if (!Number.isInteger(target)) throw new TypeError(`str-im: a numeric index must be an integer, got ${target}`);
+			const adp = this._adapter(str);
+			const emit = (cp) => cp < 0x10000 ? String.fromCharCode(cp) : String.fromCodePoint(cp);
+			if (target >= 0) { let i = 0; for (const cp of this._cps(str, adp)) if (i++ === target) return emit(cp); return undefined; }
+			let i = -1;
+			for (const cp of this._rcps(str, adp)) { if (i-- === target) return emit(cp); }
+			return undefined;
+		}
+		if (typeof target !== 'string') throw new TypeError(`str-im: target must be an index or a character, got ${typeof target}`);
+		return str.includes(target) ? target : undefined;
+	}
+
+
+	//=========================================================================
+	//=== 8. BYTES AND BOUNDARIES. Working with a utf-8 buffer without materializing a string.
+	//=========================================================================
+
+	//index of the first invalid utf-8 byte, or -1. The same automaton as in _u8points,
+	//but here the error POSITION matters, not the replacement with U+FFFD.
+	badn(buf) {
+		if (!(buf instanceof Uint8Array)) throw new TypeError('str-im: badn — utf-8 buffer (Uint8Array) only');
+		const size = buf.length;
+		for (let i = 0; i < size;) {
+			const b = buf[i];
+			if (b < 0x80) { i++; continue; }
+			let need, min, cp;
+			if (b < 0xc2) return i; //continuation without a lead, or overlong start C0/C1
+			else if (b < 0xe0) { need = 1; min = 0x80; cp = b & 0x1f; }
+			else if (b < 0xf0) { need = 2; min = 0x800; cp = b & 0x0f; }
+			else if (b < 0xf5) { need = 3; min = 0x10000; cp = b & 0x07; }
+			else return i; //lead byte > F4
+			if (i + need >= size) return i; //sequence does not fit in the buffer
+			for (let k = 1; k <= need; k++) {
+				const c = buf[i + k];
+				if ((c & 0xc0) !== 0x80) return i;
+				cp = (cp << 6) | (c & 0x3f);
+			}
+			if (cp < min || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return i; //overlong / out of range / surrogate
+			i += need + 1;
+		}
+		return -1;
+	}
+	//whether there is a BOM and how many BYTES it takes (0 — none). utf-32 is checked before
+	//utf-16, otherwise FF FE 00 00 is falsely recognized as utf-16 LE.
+	bom(buf) {
+		if (buf instanceof Uint8Array) {
+			const b = buf, n = b.length;
+			if (n >= 3 && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) return 3;
+			if (n >= 4 && b[0] === 0xff && b[1] === 0xfe && b[2] === 0 && b[3] === 0) return 4;
+			if (n >= 4 && b[0] === 0 && b[1] === 0 && b[2] === 0xfe && b[3] === 0xff) return 4;
+			if (n >= 2 && ((b[0] === 0xff && b[1] === 0xfe) || (b[0] === 0xfe && b[1] === 0xff))) return 2;
+			return 0;
+		}
+		if (typeof buf === 'string') return buf.charCodeAt(0) === 0xfeff ? 1 : 0;
+		throw new TypeError('str-im: bom — string or Uint8Array');
+	}
+
+	//[start, end, cp] triples for each code point. Needed by cut/bcut: both the slice
+	//boundaries and the value for _cplen.
+	*_cpwalk(src, adp) {
+		const size = adp.size(src);
+		let prev = -1;
+		for (const i of this._pointn(src, adp)) {
+			if (prev >= 0) yield [prev, i, this._at(src, adp, prev)];
+			prev = i;
+		}
+		if (prev >= 0) yield [prev, size, this._at(src, adp, prev)];
+	}
+	//truncate to max units without cutting a compound character in half. mode: 0 — code points
+	//(cut), 1 — utf-8 bytes (bcut), 2 — grapheme clusters (wcut). ell — the trailing ellipsis,
+	//its weight in the same units is subtracted from the limit. Everything fit — the source by reference.
+	cut(src, max, ell) { return this._cut(src, max, ell, 0); }
+	bcut(src, max, ell) { return this._cut(src, max, ell, 1); }
+	wcut(src, max, ell) { return this._cut(src, max, ell, 2); }
+	//where to cut: the unit index up to which the source stays within `limit` (max minus
+	//the ellipsis weight), or -1 when the whole source fits in `max` and nothing is cut.
+	//Shared by _cut and Mut._cut (point 13): the walk is the same, only what happens to
+	//the head differs — a slice there, a length change in place here.
+	_cutAt(src, adp, max, limit, mode) {
+		let wsum = 0, cutIdx = 0;
+		if (mode === 2) {
+			let prev = -1;
+			for (const b of this._graph(src, adp)) {
+				if (prev >= 0) {
+					if (wsum + 1 > max) return cutIdx;
+					wsum += 1;
+					if (wsum <= limit) cutIdx = b;
+				}
+				prev = b;
+			}
+		} else {
+			for (const [, end, cp] of this._cpwalk(src, adp)) {
+				const w = mode === 1 ? this._cplen(cp) : 1;
+				if (wsum + w > max) return cutIdx;
+				wsum += w;
+				if (wsum <= limit) cutIdx = end;
+			}
+		}
+		return -1;
+	}
+	_cut(src, max, ell, mode) {
+		max = this._max(max);
+		const adp = this._adapter(src);
+		const ellW = ell == null ? 0 : (mode === 0 ? this.len(ell) : mode === 1 ? this.blen(ell) : this.glen(ell));
+		const cutIdx = this._cutAt(src, adp, max, max - ellW, mode);
+		if (cutIdx < 0) return src;
+		if (typeof src === 'string') return src.slice(0, cutIdx) + (ell == null ? '' : String(ell));
+		if (src instanceof Uint8Array) {
+			const head = src.subarray(0, cutIdx);
+			if (ell == null) return head;
+			const et = ell instanceof Uint8Array ? ell : new TextEncoder().encode(String(ell));
+			const out = new Uint8Array(head.length + et.length);
+			out.set(head); out.set(et, head.length);
+			return out;
+		}
+		const head = src.slice(0, cutIdx); //Array<number>
+		if (ell == null) return head;
+		for (const ch of String(ell)) head.push(ch.codePointAt(0));
+		return head;
+	}
+
+
+	//=========================================================================
+	//=== 9. SEARCH AND COMPARE
+	//=========================================================================
+
+	//all occurrences lazily, indices in code units. rev — right to left (needles are reversed,
+	//the input is read via _runits — the whole string is not materialized). fold — case-insensitive.
+	//all — yield ALL (including nested) matches; otherwise non-nested (leftmost-longest,
+	//for rev — rightmost-longest).
+	find(str, target, opts) { return this._prime(this._gfind(str, target, false, false, opts?.all === true)); }
+	lfind(str, target, opts) { return this._prime(this._gfind(str, target, true, false, opts?.all === true)); }
+	ifind(str, target, opts) { return this._prime(this._gfind(str, target, false, true, opts?.all === true)); }
+	*_gfind(str, target, rev, fold, all) {
+		const adp = this._adapter(str);
+		let needles = this._needles(target, fold, adp.dec);
+		if (rev) needles = needles.map((a) => Int32Array.from(a).reverse());
+		const ac = this._ac(needles);
+		yield; //barrier (point 6)
+		const size = adp.size(str);
+		const foldable = fold && adp.dec !== 1;
+		let node = 0, gap = 0, k = 0;
+		for (let u of rev ? this._runits(str, adp) : this._units(str, adp)) {
+			if (foldable) u = this._fold(u);
+			node = this._step(ac, node, u);
+			if (all) {
+				for (let o = ac.out[node] ? node : ac.outNext[node]; o >= 0; o = ac.outNext[o]) {
+					const L = ac.out[o];
+					yield rev ? size - 1 - k : k + 1 - L;
+				}
+			} else {
+				let best = 0;
+				for (let o = ac.out[node] ? node : ac.outNext[node]; o >= 0; o = ac.outNext[o]) {
+					const L = ac.out[o];
+					if (L > best && k + 1 - L >= gap) best = L;
+				}
+				if (best) { yield rev ? size - 1 - k : k + 1 - best; gap = k + 1; node = 0; }
+			}
+			k++;
+		}
+	}
+
+	//bounded edit distance: the distance, or Infinity if it exceeds max (point 9).
+	//A band of width 2*max+1 (cells outside the band = big, guaranteed > max), early exit
+	//on the row minimum. opts.damerau — count transposition of adjacent characters.
+	near(a, b, max = Infinity, opts) {
+		if (typeof a !== 'string' || typeof b !== 'string') throw new TypeError('str-im: near(a, b) — both must be strings');
+		if (typeof max !== 'number' || Number.isNaN(max) || max < 0 || (max !== Infinity && !Number.isInteger(max))) {
+			throw new RangeError(`str-im: max must be an integer >= 0 or Infinity, got ${max}`);
+		}
+		if (a === b) return 0;
+		const damerau = opts?.damerau === true;
+		const A = Array.from(a, (c) => c.codePointAt(0));
+		const B = Array.from(b, (c) => c.codePointAt(0));
+		const n = A.length, m = B.length;
+		if (Math.abs(n - m) > max) return Infinity;
+		const big = max === Infinity ? n + m + 1 : max + 1;
+		let prev2 = new Array(m + 1).fill(big);
+		let prev = new Array(m + 1);
+		for (let j = 0; j <= m; j++) prev[j] = j <= max ? j : big;
+		for (let i = 1; i <= n; i++) {
+			const cur = new Array(m + 1).fill(big);
+			const jlo = max === Infinity ? 1 : Math.max(1, i - max);
+			const jhi = max === Infinity ? m : Math.min(m, i + max);
+			cur[0] = i <= max ? i : big;
+			let rowMin = cur[0];
+			for (let j = jlo; j <= jhi; j++) {
+				const cost = A[i - 1] === B[j - 1] ? 0 : 1;
+				let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+				if (damerau && i > 1 && j > 1 && A[i - 1] === B[j - 2] && A[i - 2] === B[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
+				cur[j] = v;
+				if (v < rowMin) rowMin = v;
+			}
+			if (rowMin > max) return Infinity;
+			prev2 = prev; prev = cur;
+		}
+		const d = prev[m];
+		return d > max ? Infinity : d;
+	}
+
+	//length of the common prefix/suffix in code points. b — a string or an iterable of strings:
+	//we walk them all at once and bail on the first divergence, so the cost is the answer length.
+	com(a, b) { return this._com(a, b, false); }
+	comb(a, b) { return this._com(a, b, true); }
+	_com(a, b, back) {
+		if (typeof a !== 'string') throw new TypeError(`str-im: com(a, b) — a must be a string, got ${typeof a}`);
+		const targets = typeof b === 'string' ? [b] : [...b];
+		if (targets.length === 0) throw new TypeError('str-im: empty target set');
+		const mk = (s) => {
+			if (typeof s !== 'string') throw new TypeError('str-im: a target must be a string or an iterable of strings');
+			return (back ? this._rcps(s, this._adapter(s)) : this._cps(s, this._adapter(s)))[Symbol.iterator]();
+		};
+		const ai = mk(a);
+		const its = targets.map(mk);
+		let count = 0;
+		for (;;) {
+			const an = ai.next();
+			if (an.done) break;
+			let ok = true;
+			for (const it of its) { const bn = it.next(); if (bn.done || bn.value !== an.value) { ok = false; break; } }
+			if (!ok) break;
+			count++;
+		}
+		return count;
+	}
+
+	//=========================================================================
+	//=== 10. SEGMENTATION AND PARSING
+	//=========================================================================
+
+	//whether to respect quotes/escaping per opts
+	_quoteOn(opts) { return !!(opts && (opts.quote === true || opts.quotes != null || opts.esc != null)); }
+
+	//LAZY split. sep — a string, a set of strings (via _ac), or absent (cut on line breaks
+	//\r\n|\n|\r as ONE boundary). opts.quotes/esc — don't cut inside quotes (via _quote in
+	//lockstep). opts.limit — no more than N pieces, the remainder as one piece.
+	split(str, sep, opts) { return this._prime(this._gsplit(str, sep, opts, true)); }
+	//boundaries instead of pieces: a flat stream start0,end0,start1,end1,... Parsing with no allocations.
+	splitn(str, sep, opts) { return this._prime(this._gsplit(str, sep, opts, false)); }
+	*_gsplit(str, sep, opts, pieces) {
+		const adp = this._adapter(str);
+		const quoteOn = this._quoteOn(opts);
+		const limit = opts?.limit;
+		if (limit != null && (!Number.isInteger(limit) || limit < 1)) throw new RangeError(`str-im: limit must be an integer >= 1, got ${limit}`);
+		const ac = sep == null ? null : this._ac(this._needles(sep, false, adp.dec));
+		yield; //barrier (point 6)
+		const size = adp.size(str);
+		const qit = quoteOn ? this._quote(this._units(str, adp), opts)[Symbol.iterator]() : null;
+		let node = 0, start = 0, count = 0;
+		for (let i = 0; i < size; i++) {
+			const u = adp.at(str, i);
+			const q = qit ? qit.next().value : 0;
+			let mStart = -1, mEnd = -1;
+			if (!quoteOn || q === 0) {
+				if (ac === null) {
+					//line breaks: \r\n as one boundary — the only case that needs a lookahead
+					if (u === 13) { mStart = i; mEnd = (i + 1 < size && adp.at(str, i + 1) === 10) ? i + 2 : i + 1; }
+					else if (u === 10) { mStart = i; mEnd = i + 1; }
+				} else {
+					node = this._step(ac, node, u);
+					let best = 0;
+					for (let o = ac.out[node] ? node : ac.outNext[node]; o >= 0; o = ac.outNext[o]) {
+						const L = ac.out[o];
+						if (L > best && i + 1 - L >= start) best = L;
+					}
+					if (best) { mStart = i + 1 - best; mEnd = i + 1; }
+				}
+			}
+			if (mStart >= 0) {
+				if (limit != null && count >= limit - 1) break; //the remainder as the last piece
+				if (pieces) yield str.slice(start, mStart); else { yield start; yield mStart; }
+				count++;
+				start = mEnd;
+				node = 0;
+				if (mEnd > i + 1) { if (qit) for (let z = i + 1; z < mEnd; z++) qit.next(); i = mEnd - 1; } //skip the \n of \r\n without desyncing the quote mask
+			}
+		}
+		if (pieces) yield str.slice(start, size); else { yield start; yield size; }
+	}
+
+	//bracket pair maps: open->close and close->open. Default () [] {} <>.
+	_pairs(opts) {
+		const fwd = new Map(), bwd = new Map();
+		const add = (o, c) => { fwd.set(o, c); bwd.set(c, o); };
+		const p = opts?.pairs;
+		if (p) {
+			const it = Array.isArray(p) ? p : Object.entries(p);
+			for (const [o, c] of it) add(String(o).codePointAt(0), String(c).codePointAt(0));
+		} else { add(40, 41); add(91, 93); add(123, 125); add(60, 62); }
+		return { fwd, bwd };
+	}
+	//given the index of the OPENING bracket, return the index of the closing one, respecting
+	//nesting and quotes. Not found -> -1.
+	pair(str, i, opts) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (!Number.isInteger(i) || i < 0 || i >= str.length) throw new RangeError(`str-im: position ${i} out of range 0..${str.length - 1}`);
+		const adp = this._adapter(str);
+		const openU = str.charCodeAt(i);
+		const closeU = this._pairs(opts).fwd.get(openU);
+		if (closeU === undefined) throw new RangeError(`str-im: no opening bracket at position ${i}`);
+		const quoteOn = this._quoteOn(opts);
+		const qit = quoteOn ? this._quote(this._units(str, adp), opts)[Symbol.iterator]() : null;
+		let depth = 0, j = 0;
+		for (const u of this._units(str, adp)) {
+			const q = qit ? qit.next().value : 0;
+			if (j === i) depth = 1;
+			else if (j > i && (!quoteOn || q === 0)) {
+				if (u === openU) depth++;
+				else if (u === closeU && --depth === 0) return j;
+			}
+			j++;
+		}
+		return -1;
+	}
+	//given the index of the CLOSING bracket, return the index of the opening one (a pass backward).
+	pairb(str, i, opts) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (!Number.isInteger(i) || i < 0 || i >= str.length) throw new RangeError(`str-im: position ${i} out of range 0..${str.length - 1}`);
+		const adp = this._adapter(str);
+		const closeU = str.charCodeAt(i);
+		const openU = this._pairs(opts).bwd.get(closeU);
+		if (openU === undefined) throw new RangeError(`str-im: no closing bracket at position ${i}`);
+		const quoteOn = this._quoteOn(opts);
+		let mask = null;
+		if (quoteOn) { mask = []; for (const q of this._quote(this._units(str, adp), opts)) mask.push(q); }
+		let depth = 0;
+		for (let j = i; j >= 0; j--) {
+			if (j === i) { depth = 1; continue; }
+			if (quoteOn && mask[j] !== 0) continue;
+			const u = str.charCodeAt(j);
+			if (u === closeU) depth++;
+			else if (u === openU && --depth === 0) return j;
+		}
+		return -1;
+	}
+
+	//indentation analysis: {char, size, min, mixed}. Empty lines don't enter min.
+	//size — the step (GCD of non-zero indents), mixed — spaces and tabs are mixed somewhere.
+	ind(str) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const gcd = (a, b) => { while (b) { const t = a % b; a = b; b = t; } return a; };
+		let min = Infinity, spaces = false, tabs = false, mixed = false, step = 0;
+		for (const line of str.split('\n')) {
+			let sp = 0, tb = 0, k = 0;
+			for (; k < line.length; k++) { const c = line.charCodeAt(k); if (c === 32) sp++; else if (c === 9) tb++; else break; }
+			if (k === line.length) continue; //empty or whitespace-only — skip
+			if (sp) spaces = true;
+			if (tb) tabs = true;
+			if (sp && tb) mixed = true;
+			const indent = sp + tb;
+			if (indent < min) min = indent;
+			if (indent > 0) step = step ? gcd(step, indent) : indent;
+		}
+		if (spaces && tabs) mixed = true;
+		return { char: tabs && !spaces ? '\t' : ' ', size: step, min: min === Infinity ? 0 : min, mixed };
+	}
+	//strip the common indent: the longest common whitespace prefix of non-empty lines.
+	dedent(str) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const lines = str.split('\n');
+		let prefix = null;
+		for (const line of lines) {
+			let k = 0;
+			for (; k < line.length; k++) { const c = line.charCodeAt(k); if (c !== 32 && c !== 9) break; }
+			if (k === line.length) continue; //an empty line doesn't constrain the common prefix
+			const ws = line.slice(0, k);
+			if (prefix === null) prefix = ws;
+			else { let j = 0; while (j < prefix.length && j < ws.length && prefix[j] === ws[j]) j++; prefix = prefix.slice(0, j); }
+			if (prefix === '') return str;
+		}
+		if (!prefix) return str;
+		return lines.map((l) => l.startsWith(prefix) ? l.slice(prefix.length) : l).join('\n');
+	}
+
+	//escape dangerous characters with the escape character (\ by default). The escape character
+	//itself is escaped too. Found nothing -> the original string by reference.
+	esc(str, chars, opts) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const e = opts?.esc ?? '\\';
+		const set = new Set();
+		for (const ch of String(chars ?? '')) set.add(ch.codePointAt(0));
+		set.add(e.codePointAt(0));
+		let out = null;
+		for (let i = 0; i < str.length;) {
+			const cp = str.codePointAt(i);
+			const w = cp > 0xffff ? 2 : 1;
+			if (set.has(cp)) { if (out === null) out = str.slice(0, i); out += e + String.fromCodePoint(cp); }
+			else if (out !== null) out += String.fromCodePoint(cp);
+			i += w;
+		}
+		return out === null ? str : out;
+	}
+	//remove escaping: the escape character is dropped, the next character is taken as a literal.
+	//A trailing lone escape is preserved. No escape at all -> the original string.
+	unesc(str, opts) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const e = opts?.esc ?? '\\';
+		if (!str.includes(e)) return str;
+		const ec = e.codePointAt(0);
+		let out = '';
+		for (let i = 0; i < str.length;) {
+			const cp = str.codePointAt(i);
+			const w = cp > 0xffff ? 2 : 1;
+			if (cp === ec && i + w < str.length) {
+				const nx = str.codePointAt(i + w);
+				out += String.fromCodePoint(nx);
+				i += w + (nx > 0xffff ? 2 : 1);
+			} else { out += String.fromCodePoint(cp); i += w; }
+		}
+		return out;
+	}
+
+	//trim with a customizable set (\p{White_Space} by default). Works from the edges only,
+	//stopping at the first non-matching character. trim — both edges, ltrim / rtrim — one.
+	trim(str, chars) { return this._trim(str, chars, true, true); }
+	ltrim(str, chars) { return this._trim(str, chars, true, false); }
+	rtrim(str, chars) { return this._trim(str, chars, false, true); }
+	_trimtest(chars) {
+		if (chars == null) return (cp) => this._is('WS', cp);
+		const set = new Set();
+		for (const ch of String(chars)) set.add(ch.codePointAt(0));
+		return (cp) => set.has(cp);
+	}
+	_trim(str, chars, left, right) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const test = this._trimtest(chars);
+		let a = 0, b = str.length;
+		if (left) while (a < b) { const cp = str.codePointAt(a); if (!test(cp)) break; a += cp > 0xffff ? 2 : 1; }
+		if (right) while (b > a) {
+			let s = b - 1, cp = str.charCodeAt(s);
+			if (cp >= 0xdc00 && cp <= 0xdfff && s - 1 >= a) { const hi = str.charCodeAt(s - 1); if (hi >= 0xd800 && hi <= 0xdbff) { cp = (hi - 0xd800) * 0x400 + cp - 0xdc00 + 0x10000; s--; } }
+			if (!test(cp)) break;
+			b = s;
+		}
+		return a === 0 && b === str.length ? str : str.slice(a, b);
+	}
+
+	//=========================================================================
+	//=== 11. UNICODE ANALYSIS. The same scheme of unique iterators, but the element is a
+	//=== property of the character, not the character itself. The pipeline is reused entirely.
+	//=========================================================================
+
+	//unique scripts of the string (names), in order of first appearance.
+	scr(str, max = Infinity) { return this._prime(this._gscr(str, max)); }
+	*_gscr(str, max) {
+		const adp = this._adapter(str);
+		max = this._max(max);
+		yield; //barrier (point 6)
+		const seen = new Set();
+		for (const cp of this._cps(str, adp)) {
+			const id = this._script(cp);
+			if (seen.has(id)) continue;
+			seen.add(id);
+			yield this._scriptName(id);
+			if (seen.size >= max) return;
+		}
+	}
+	//whether scripts are mixed. Common/Inherited/Unknown are ignored: digits and punctuation
+	//are everywhere and are not a mixture. Return (point 5): 0 — one script, 1 — a mixture, -1 — none at all.
+	mix(str) {
+		const adp = this._adapter(str);
+		const common = T.SCRIPTS.indexOf('Common') + 1;
+		const inherited = T.SCRIPTS.indexOf('Inherited') + 1;
+		let found = -1;
+		for (const cp of this._cps(str, adp)) {
+			const id = this._script(cp);
+			if (id === 0 || id === common || id === inherited) continue;
+			if (found === -1) found = id;
+			else if (id !== found) return 1;
+		}
+		return found === -1 ? -1 : 0;
+	}
+	//register your own confusables (TR39). map — an object/Map char->char|string.
+	//A process-wide static, like use/alphabet: the registry is one per process.
+	static confuse(map) {
+		if (!map) throw new TypeError('str-im: confuse(map) — an object or a Map is required');
+		const it = map instanceof Map ? map.entries() : Object.entries(map);
+		for (const [k, v] of it) CONFUSE.set(String(k).codePointAt(0), String(v));
+		return strim;
+	}
+	//TR39 skeleton: the visually indistinguishable collapses to one representative. There is no
+	//full confusables table in the package, hence: NFKD (removes fullwidth, ligatures,
+	//compatibility), then a built-in set of cross-script homoglyphs (Cyrillic/Greek -> Latin)
+	//and the user's from confuse(), dropping combining marks and case folding.
+	skel(str) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		let out = '';
+		for (const ch of str.normalize('NFKD')) {
+			const cp = ch.codePointAt(0);
+			const c = CONFUSE.get(cp);
+			if (c !== undefined) { for (const cc of c) out += String.fromCodePoint(this._fold(cc.codePointAt(0))); continue; }
+			if (this._is('M', cp)) continue; //a combining mark — doesn't affect the skeleton
+			out += String.fromCodePoint(this._fold(cp));
+		}
+		return out;
+	}
+	//strip diacritics: NFD, drop everything in \p{M}, NFC. A composition, not an algorithm.
+	deburr(str) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		let out = '';
+		for (const ch of str.normalize('NFD')) if (!this._is('M', ch.codePointAt(0))) out += ch;
+		return out.normalize('NFC');
+	}
+
+
+	//=========================================================================
+	//=== 12. METRICS
+	//=========================================================================
+
+	//Shannon entropy over _freq. base: 2 — bits, Math.E — nats. n>1 — over n-grams
+	//(the rolling hash as a window identifier), so meaningful text is better told from noise.
+	ent(str, base = 2, n = 1) {
+		if (typeof base !== 'number' || Number.isNaN(base) || base <= 0 || base === 1) throw new RangeError(`str-im: base must be > 0 and != 1, got ${base}`);
+		const adp = this._adapter(str);
+		n = this._max(n);
+		const freq = n === 1 ? this._freq(this._cps(str, adp)) : this._freq(this._win(this._cps(str, adp), n, 1));
+		const total = freq.total;
+		if (total === 0) return 0;
+		let H = 0;
+		const acc = (c) => { if (c > 0) { const p = c / total; H -= p * Math.log(p); } };
+		for (let i = 0; i <= freq.top; i++) if (freq.arr[i]) acc(freq.arr[i]);
+		if (freq.map) for (const c of freq.map.values()) acc(c);
+		return H / Math.log(base);
+	}
+	//N-GRAMS: the window start index in source units (not a substring — the consumer slices).
+	//gram — by code units, wgram — by code points (the window doesn't cut a surrogate pair).
+	gram(str, n = 2) { return this._prime(this._ggram(str, n, false)); }
+	wgram(str, n = 2) { return this._prime(this._ggram(str, n, true)); }
+	*_ggram(str, n, wide) {
+		const adp = this._adapter(str);
+		n = this._max(n);
+		yield; //barrier (point 6)
+		//wide: a stream of code-point INDICES -> the window yields the index of its first (mode 2);
+		//otherwise the window over code units yields the ordinal start index (mode 0 == unit index).
+		if (wide) yield* this._win(this._pointn(str, adp), n, 2);
+		else yield* this._win(this._units(str, adp), n, 0);
+	}
+	//rolling hash (Rabin-Karp) over the same window by code points: the next one from the
+	//previous in O(1). Content-defined chunking, dedup, repeat detection.
+	hash(str, n = 2) { return this._prime(this._ghash(str, n)); }
+	*_ghash(str, n) {
+		const adp = this._adapter(str);
+		n = this._max(n);
+		yield; //barrier (point 6)
+		yield* this._win(this._cps(str, adp), n, 1);
+	}
+
+
+	//=========================================================================
+	//=== 13. SECOND TIER. The niche is taken, but it's useful.
+	//=========================================================================
+
+	//glob without a regexp: * ? [abc] [a-z] [!neg] with two-pointer backtracking (O(1) memory
+	//by position, code points put into arrays for astral correctness). opts.nocase.
+	glob(str, pattern, opts) {
+		if (typeof str !== 'string' || typeof pattern !== 'string') throw new TypeError('str-im: glob(str, pattern) — both must be strings');
+		const S = Array.from(str, (c) => c.codePointAt(0));
+		const P = Array.from(pattern, (c) => c.codePointAt(0));
+		const fold = opts?.nocase ? (cp) => this._fold(cp) : (cp) => cp;
+		//match the class [..] against code point c, starting at P[k]='['. -> [ok, nextK] or null.
+		const klass = (k, c) => {
+			let j = k + 1, neg = false;
+			if (P[j] === 33 || P[j] === 94) { neg = true; j++; }
+			let hit = false, firstIn = true;
+			while (j < P.length && (P[j] !== 93 || firstIn)) {
+				firstIn = false;
+				if (P[j + 1] === 45 && j + 2 < P.length && P[j + 2] !== 93) {
+					if (c >= fold(P[j]) && c <= fold(P[j + 2])) hit = true;
+					j += 3;
+				} else { if (fold(P[j]) === c) hit = true; j++; }
+			}
+			if (j >= P.length) return null; //unterminated [ — treat '[' as a literal
+			return [hit !== neg, j + 1];
+		};
+		let si = 0, pi = 0, star = -1, ss = 0;
+		while (si < S.length) {
+			const c = fold(S[si]);
+			if (pi < P.length && P[pi] === 63) { si++; pi++; }
+			else if (pi < P.length && P[pi] === 91 && klass(pi, c) !== null) {
+				const r = klass(pi, c);
+				if (r[0]) { si++; pi = r[1]; }
+				else if (star >= 0) { pi = star + 1; si = ++ss; }
+				else return false;
+			}
+			else if (pi < P.length && P[pi] === 42) { star = pi++; ss = si; }
+			else if (pi < P.length && fold(P[pi]) === c) { si++; pi++; }
+			else if (star >= 0) { pi = star + 1; si = ++ss; }
+			else return false;
+		}
+		while (pi < P.length && P[pi] === 42) pi++;
+		return pi === P.length;
+	}
+	//naming style: 'camel','pascal','snake','screaming','kebab','dot','mixed','lower','unknown'.
+	//Several different separators at once -> 'mixed'. Determined by separators and case.
+	style(str) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		const hasU = str.includes('_'), hasD = str.includes('-'), hasDot = str.includes('.');
+		if ((hasU ? 1 : 0) + (hasD ? 1 : 0) + (hasDot ? 1 : 0) > 1) return 'mixed';
+		let upper = 0, lower = 0, letters = 0;
+		for (const cp of this._cps(str, this._adapter(str))) {
+			if (this._is('Lu', cp)) { upper++; letters++; }
+			else if (this._is('Ll', cp)) { lower++; letters++; }
+			else if (this._is('L', cp)) letters++;
+		}
+		if (hasDot) return 'dot';
+		if (hasD) return 'kebab';
+		if (hasU) return upper > 0 && lower === 0 ? 'screaming' : 'snake';
+		if (letters === 0) return 'unknown';
+		if (upper > 0 && lower === 0) return 'screaming';
+		if (this._is('Lu', str.codePointAt(0))) return 'pascal';
+		return upper > 0 ? 'camel' : 'lower';
+	}
+	//wrap by WIDTH (dlen), not by length: CJK and emoji don't break the layout. ANSI-CSI
+	//is not counted as width. Explicit \n are preserved. Break on spaces (hyphens — later,
+	//UAX #14 is a separate large table). A long word overflows the line, it isn't split.
+	wrap(str, width, opts) { return this._prime(this._gwrap(str, width, opts)); }
+	*_gwrap(str, width, opts) {
+		if (typeof str !== 'string') throw new TypeError(`str-im: str must be a string, got ${typeof str}`);
+		if (!Number.isInteger(width) || width < 1) throw new RangeError(`str-im: width must be an integer >= 1, got ${width}`);
+		yield; //barrier (point 6)
+		for (const para of str.split('\n')) {
+			let line = '', lineW = 0, first = true;
+			for (const word of para.split(' ')) {
+				const ww = this._vwidth(word);
+				if (first) { line = word; lineW = ww; first = false; }
+				else if (lineW + 1 + ww <= width) { line += ' ' + word; lineW += 1 + ww; }
+				else { yield line; line = word; lineW = ww; }
+			}
+			yield line;
+		}
+	}
+	//visual width of a string in columns, stripping ANSI-CSI (ESC '[' … final byte @-~).
+	_vwidth(s) {
+		const adp = this._adapter(s);
+		const cps = [...this._cps(s, adp)], out = [];
+		for (let i = 0; i < cps.length; i++) {
+			if (cps[i] === 0x1b) { i++; if (cps[i] === 0x5b) { i++; while (i < cps.length && !(cps[i] >= 0x40 && cps[i] <= 0x7e)) i++; } continue; }
+			out.push(cps[i]);
+		}
+		return this._cpsw(out);
+	}
+
+
+	//=========================================================================
+	//=== 14. MUTABLE STRING (point 13). The only method that hands out something writable.
+	//=========================================================================
+
+	//a string is decoded ONCE into a Uint16Array of code units — the single allocation on the
+	//way in; a utf-8 buffer is edited in place, the caller's bytes, no copy at all. Anything
+	//else is a TypeError (point 6). The Mut remembers `this`, so a configured engine
+	//(_strim) edits with its own overrides (point 11).
+	mut(src) {
+		if (typeof src === 'string') {
+			const b = new Uint16Array(src.length);
+			for (let i = 0; i < src.length; i++) b[i] = src.charCodeAt(i);
+			return new MutU16(this, b, b.length);
+		}
+		if (src instanceof Uint8Array) return new MutU8(this, src, src.length);
+		throw new TypeError(`str-im: mut(src) — a string or a utf-8 Uint8Array, got ${src === null ? 'null' : typeof src}`);
+	}
+}
+
+
+//=========================================================================
+//=== MUTABLE STRING (point 13). The engine READS; these WRITE, in place.
+//=========================================================================
+
+//The shared part: everything that can be said in unit indices and the engine's index streams.
+//What differs between utf-16 and utf-8 — how many units a code point takes, how to write one,
+//where the previous one starts, how to materialize — lives in the two subclasses, and each is
+//registered as its own source: an adapter's dec is fixed per constructor (point 4).
+class Mut {
+	constructor(engine, buf, n) {
+		this.engine = engine; //the instance that made us: every call dispatches through it (point 11)
+		this.buf = buf; //the one buffer; never reallocated
+		this.n = n; //live length in units; only ever goes down
+	}
+	get length() { return this.n; }
+	get [Symbol.toStringTag]() { return 'Mut'; }
+	[Symbol.toPrimitive]() { return this.toString(); }
+	toJSON() { return this.toString(); }
+
+	//--- 0. the compaction primitive ---
+
+	//copy [a, b) down to the write pointer w and return the new w. copyWithin is a memmove.
+	//Every editing method streams over one of the engine's index generators and keeps the
+	//ranges it wants. w <= a always holds because kept ranges arrive in ascending order, so a
+	//write never lands at or beyond the generator's read position — the buffer being read IS
+	//the buffer being written, and this ordering is exactly what makes that safe.
+	_keep(w, a, b) {
+		if (w !== a) this.buf.copyWithin(w, a, b);
+		return w + (b - a);
+	}
+	//code points as [start, end) unit ranges without allocating a pair per element (point 8):
+	//the engine yields starts, the end of one is the start of the next, the last ends at n.
+	_walk(fn) {
+		const e = this.engine, adp = e._adapter(this);
+		let prev = -1;
+		for (const i of e._pointn(this, adp)) {
+			if (prev >= 0) fn(prev, i, e._at(this, adp, prev));
+			prev = i;
+		}
+		if (prev >= 0) fn(prev, this.n, e._at(this, adp, prev));
+	}
+
+	//--- 1. slices: keep a part ---
+
+	//keep [start, end) in units. Out of range is a RangeError, not a clamp (point 6).
+	slice(start, end = this.n) {
+		if (!Number.isInteger(start) || !Number.isInteger(end)) throw new TypeError(`str-im: slice(start, end) — integers required, got ${start}, ${end}`);
+		if (start < 0 || end > this.n || start > end) throw new RangeError(`str-im: slice(${start}, ${end}) out of range 0..${this.n}`);
+		if (start > 0) this.buf.copyWithin(0, start, end);
+		this.n = end - start;
+		return this;
+	}
+	//keep only the piece after / before the first / last `target` — the substr family, in place.
+	//A string target is searched through the engine (find / lfind), so it works on utf-8 too;
+	//a number is a position. Not found — NotFound, exactly as in the engine (point 6).
+	substr(target, offset = Infinity) { return this._sub(target, offset, false, false); }
+	lsubstr(target, offset = Infinity) { return this._sub(target, offset, true, false); }
+	substrb(target, offset = Infinity) { return this._sub(target, offset, false, true); }
+	lsubstrb(target, offset = Infinity) { return this._sub(target, offset, true, true); }
+	_sub(target, offset, last, back) {
+		const e = this.engine;
+		offset = e._offset(offset);
+		let i, tlen = 0;
+		if (typeof target === 'number') {
+			if (!Number.isInteger(target)) throw new TypeError(`str-im: a numeric target must be an integer, got ${target}`);
+			if (target < 0 || target > this.n) throw new RangeError(`str-im: position ${target} out of range 0..${this.n}`);
+			i = target;
+		} else if (typeof target !== 'string') {
+			throw new TypeError(`str-im: target must be a string or a position, got ${typeof target}`);
+		} else if (target === '') {
+			i = last ? this.n : 0; //indexOf('') is 0, lastIndexOf('') is the length
+		} else {
+			const r = (last ? e.lfind(this, target) : e.find(this, target)).next();
+			if (r.done) throw new NotFound(JSON.stringify(target));
+			i = r.value;
+			tlen = e._needles(target, false, e._adapter(this).dec)[0].length;
+		}
+		if (back) return this.slice(offset === Infinity ? 0 : Math.max(0, i - offset), i);
+		const start = i + tlen;
+		return this.slice(start, offset === Infinity ? this.n : Math.min(this.n, start + offset));
+	}
+
+	//--- 2. dropping ---
+
+	//remove every occurrence of the needles (leftmost-longest, non-overlapping) — clear, in place.
+	//splitn yields exactly the pieces BETWEEN matches, validated at the call.
+	drop(needles) {
+		if (needles == null) throw new TypeError('str-im: drop(needles) — needles are required');
+		const it = this.engine.splitn(this, needles);
+		let w = 0;
+		for (let a = it.next(); !a.done; a = it.next()) w = this._keep(w, a.value, it.next().value);
+		this.n = w;
+		return this;
+	}
+	//collapse runs to `keep` (default 1); chars — only these characters. flat, in place.
+	flat(chars, keep = 1) {
+		const e = this.engine;
+		keep = e._max(keep);
+		let set = null;
+		if (chars != null) { set = new Set(); for (const ch of String(chars)) set.add(ch.codePointAt(0)); }
+		let w = 0, prev = -1, run = 0;
+		this._walk((a, b, cp) => {
+			run = cp === prev ? run + 1 : 1;
+			prev = cp;
+			if (run <= (set === null || set.has(cp) ? keep : Infinity)) w = this._keep(w, a, b);
+		});
+		this.n = w;
+		return this;
+	}
+	//drop the escape character and keep what follows it literally — unesc, in place.
+	//A trailing lone escape stays, as in the engine.
+	unesc(opts) {
+		const ec = (opts?.esc ?? '\\').codePointAt(0);
+		let w = 0, lit = false;
+		this._walk((a, b, cp) => {
+			if (lit) { lit = false; w = this._keep(w, a, b); }
+			else if (cp === ec && b < this.n) lit = true;
+			else w = this._keep(w, a, b);
+		});
+		this.n = w;
+		return this;
+	}
+
+	//--- 3. edges ---
+
+	//trim a set (\p{White_Space} by default) from the edges — trim / ltrim / rtrim, in place.
+	//The left edge walks forward on the engine's index stream; the right edge walks back one
+	//code point at a time (_back), and a stray unit that is not a whole character stops it.
+	trim(chars) { return this._trim(chars, true, true); }
+	ltrim(chars) { return this._trim(chars, true, false); }
+	rtrim(chars) { return this._trim(chars, false, true); }
+	_trim(chars, left, right) {
+		const e = this.engine, adp = e._adapter(this), test = e._trimtest(chars);
+		let a = 0, b = this.n;
+		if (left) {
+			a = b; //until a character says otherwise, everything is trimmable
+			for (const i of e._pointn(this, adp)) if (!test(e._at(this, adp, i))) { a = i; break; }
+		}
+		if (right) while (b > a) {
+			const s = this._back(b, a), cp = e._at(this, adp, s);
+			if (s + this._units(cp) !== b || !test(cp)) break;
+			b = s;
+		}
+		if (a === 0 && b === this.n) return this;
+		if (a > 0) this.buf.copyWithin(0, a, b);
+		this.n = b - a;
+		return this;
+	}
+	//truncate to `max` code points / utf-8 bytes / grapheme clusters — cut / bcut / wcut, in
+	//place. The walk is the engine's own (_cutAt). An ellipsis is written over the cut region
+	//and must fit in it: the buffer never grows, and the check comes before the write.
+	cut(max, ell) { return this._cut(max, ell, 0); }
+	bcut(max, ell) { return this._cut(max, ell, 1); }
+	wcut(max, ell) { return this._cut(max, ell, 2); }
+	_cut(max, ell, mode) {
+		const e = this.engine, adp = e._adapter(this);
+		max = e._max(max);
+		const ellW = ell == null ? 0 : (mode === 0 ? e.len(ell) : mode === 1 ? e.blen(ell) : e.glen(ell));
+		const cutIdx = e._cutAt(this, adp, max, max - ellW, mode);
+		if (cutIdx < 0) return this; //fits — untouched
+		if (ell == null) { this.n = cutIdx; return this; }
+		const tail = this._encode(ell);
+		if (cutIdx + tail.length > this.n) throw new RangeError(`str-im: the ellipsis needs ${cutIdx + tail.length} units, the buffer holds ${this.n} — a Mut never grows`);
+		this.buf.set(tail, cutIdx);
+		this.n = cutIdx + tail.length;
+		return this;
+	}
+	//strip the indent common to all non-empty lines — dedent, in place. Two passes: find the
+	//prefix (spaces and tabs are single units in both encodings, so this is a plain unit scan),
+	//then compact. The prefix lives in the first non-empty line, which compaction overwrites,
+	//so it is copied out first — the one small allocation here besides an ellipsis.
+	dedent() {
+		const buf = this.buf, n = this.n;
+		let pStart = -1, pLen = 0;
+		for (let ls = 0; ls < n;) {
+			let k = ls;
+			while (k < n && (buf[k] === 32 || buf[k] === 9)) k++;
+			let le = k;
+			while (le < n && buf[le] !== 10) le++;
+			if (k < le) { //a line with something after its indent constrains the prefix
+				if (pStart < 0) { pStart = ls; pLen = k - ls; }
+				else { let j = 0; while (j < pLen && ls + j < k && buf[pStart + j] === buf[ls + j]) j++; pLen = j; }
+				if (pLen === 0) return this;
+			}
+			ls = le + 1;
+		}
+		if (pStart < 0) return this;
+		const pre = buf.slice(pStart, pStart + pLen);
+		let w = 0;
+		for (let ls = 0; ls < n;) {
+			let le = ls;
+			while (le < n && buf[le] !== 10) le++;
+			let j = 0;
+			while (j < pLen && ls + j < le && buf[ls + j] === pre[j]) j++;
+			w = this._keep(w, j === pLen ? ls + pLen : ls, le < n ? le + 1 : le);
+			ls = le + 1;
+		}
+		this.n = w;
+		return this;
+	}
+
+	//--- 4. same-length rewrites ---
+
+	//wrap by display width, in place: the space before a word that no longer fits becomes a
+	//newline. Same words, same length, same rule as the engine's wrap — the engine yields
+	//lines, this rewrites separators. Paragraphs (\n) are kept; a long word overflows.
+	//Space and newline are one unit in utf-16 and utf-8 alike, so the scan is on raw units.
+	wrap(width) {
+		if (!Number.isInteger(width) || width < 1) throw new RangeError(`str-im: width must be an integer >= 1, got ${width}`);
+		const buf = this.buf, n = this.n;
+		let lineW = 0, first = true;
+		for (let ws = 0; ws <= n;) {
+			let we = ws;
+			while (we < n && buf[we] !== 32 && buf[we] !== 10) we++;
+			const ww = this._vwidth(ws, we);
+			if (first) { lineW = ww; first = false; }
+			else if (lineW + 1 + ww <= width) lineW += 1 + ww;
+			else { buf[ws - 1] = 10; lineW = ww; }
+			if (we >= n) break;
+			if (buf[we] === 10) first = true;
+			ws = we + 1;
+		}
+		return this;
+	}
+	//display width of [a, b) — the engine's _vwidth over a range, ANSI-CSI excluded
+	_vwidth(a, b) {
+		const e = this.engine, adp = e._adapter(this);
+		const out = [];
+		for (let i = a; i < b;) {
+			const cp = e._at(this, adp, i);
+			i = this._next(i);
+			if (cp === 0x1b) {
+				if (i < b) {
+					const c1 = e._at(this, adp, i);
+					i = this._next(i);
+					if (c1 === 0x5b) while (i < b) { const c = e._at(this, adp, i); i = this._next(i); if (c >= 0x40 && c <= 0x7e) break; }
+				}
+				continue;
+			}
+			out.push(cp);
+		}
+		return e._cpsw(out);
+	}
+	//simple case folding in place, by the engine's table. Pass one proves every folded code
+	//point fits the slot of the original (utf-16 never changes width; in utf-8 a few do — Ⱥ
+	//U+023A is 2 bytes, ⱥ U+2C65 is 3) — a RangeError before the first write, never a
+	//half-folded buffer. Pass two writes, compacting where a fold got narrower.
+	fold() {
+		const e = this.engine, adp = e._adapter(this);
+		for (let i = 0; i < this.n;) {
+			const cp = e._at(this, adp, i), next = this._next(i), f = e._fold(cp);
+			if (f !== cp && this._units(f) > next - i) throw new RangeError(`str-im: fold — U+${cp.toString(16).toUpperCase()} folds to U+${f.toString(16).toUpperCase()}, which is wider here; a Mut never grows`);
+			i = next;
+		}
+		let w = 0;
+		this._walk((a, b, cp) => {
+			const f = e._fold(cp);
+			w = f === cp ? this._keep(w, a, b) : w + this._put(w, f);
+		});
+		this.n = w;
+		return this;
+	}
+}
+
+//utf-16 code units over a Uint16Array. Materialization is String.fromCharCode in chunks:
+//one call, one string for anything up to 8 K units; a TextDecoder would be as cheap but
+//replaces a lone surrogate with U+FFFD, and the user's data is not ours to repair.
+class MutU16 extends Mut {
+	_units(cp) { return cp >= 0x10000 ? 2 : 1; }
+	_put(i, cp) {
+		if (cp < 0x10000) { this.buf[i] = cp; return 1; }
+		cp -= 0x10000;
+		this.buf[i] = 0xd800 + (cp >> 10);
+		this.buf[i + 1] = 0xdc00 + (cp & 0x3ff);
+		return 2;
+	}
+	//start of the code point that ends at b (b > a): one unit, or two for a surrogate pair
+	_back(b, a) {
+		const s = b - 1, u = this.buf[s];
+		if (u >= 0xdc00 && u <= 0xdfff && s > a) { const h = this.buf[s - 1]; if (h >= 0xd800 && h <= 0xdbff) return s - 1; }
+		return s;
+	}
+	//start of the code point after the one at i
+	_next(i) {
+		const u = this.buf[i];
+		if (u >= 0xd800 && u <= 0xdbff && i + 1 < this.n) { const l = this.buf[i + 1]; if (l >= 0xdc00 && l <= 0xdfff) return i + 2; }
+		return i + 1;
+	}
+	_encode(ell) {
+		const s = ell instanceof Uint8Array ? U8DEC.decode(ell) : String(ell);
+		const out = new Uint16Array(s.length);
+		for (let i = 0; i < s.length; i++) out[i] = s.charCodeAt(i);
+		return out;
+	}
+	toString() {
+		const b = this.buf, n = this.n;
+		if (n <= 8192) return String.fromCharCode.apply(null, n === b.length ? b : b.subarray(0, n));
+		const parts = [];
+		for (let i = 0; i < n; i += 8192) parts.push(String.fromCharCode.apply(null, b.subarray(i, Math.min(n, i + 8192))));
+		return parts.join('');
+	}
+	value() { return this.toString(); }
+}
+
+//utf-8 bytes over the caller's own Uint8Array. value() is a view of the live prefix — no
+//copy; toString() decodes it once.
+class MutU8 extends Mut {
+	_units(cp) { return this.engine._cplen(cp); }
+	_put(i, cp) {
+		const b = this.buf;
+		if (cp < 0x80) { b[i] = cp; return 1; }
+		if (cp < 0x800) { b[i] = 0xc0 | (cp >> 6); b[i + 1] = 0x80 | (cp & 0x3f); return 2; }
+		if (cp < 0x10000) { b[i] = 0xe0 | (cp >> 12); b[i + 1] = 0x80 | ((cp >> 6) & 0x3f); b[i + 2] = 0x80 | (cp & 0x3f); return 3; }
+		b[i] = 0xf0 | (cp >> 18); b[i + 1] = 0x80 | ((cp >> 12) & 0x3f); b[i + 2] = 0x80 | ((cp >> 6) & 0x3f); b[i + 3] = 0x80 | (cp & 0x3f);
+		return 4;
+	}
+	//start of the character that ends at b: step back over continuation bytes to the lead
+	_back(b, a) {
+		let s = b - 1;
+		while (s > a && (this.buf[s] & 0xc0) === 0x80) s--;
+		return s;
+	}
+	_next(i) {
+		i++;
+		while (i < this.n && (this.buf[i] & 0xc0) === 0x80) i++;
+		return i;
+	}
+	_encode(ell) { return ell instanceof Uint8Array ? ell : U8ENC.encode(String(ell)); }
+	toString() { return U8DEC.decode(this.buf.subarray(0, this.n)); }
+	value() { return this.buf.subarray(0, this.n); }
+}
+
+//both are sources (point 4): size is the live length, units are the buffer's own
+strim.use(MutU16, { size: (m) => m.n, at: (m, i) => m.buf[i], dec: 0 });
+strim.use(MutU8, { size: (m) => m.n, at: (m, i) => m.buf[i], dec: 1 });
+
+//a built-in set of cross-script homoglyphs for skel: Cyrillic and Greek characters that
+//look identical to Latin ones -> Latin. There is no full TR39 table in the package;
+//this is a practical minimum for catching fake domains/handles. Extended via confuse().
+const CONFUSE = new Map();
+{
+	//the left string (homoglyphs) maps character-by-character to the right one (Latin). The
+	//lengths MUST match — otherwise the whole tail shifts; in skel the target is also case-folded.
+	const from = 'аеорсух' + 'АВЕКМНОРСТХ' + 'ѕіј' + 'ϲοαρ' + 'ΑΒΕΗΙΚΜΝΟΡΤΧΥ';
+	const to = 'aeopcyx' + 'ABEKMHOPCTX' + 'sij' + 'coap' + 'ABEHIKMNOPTXY';
+	for (let i = 0; i < from.length; i++) CONFUSE.set(from.charCodeAt(i), to[i]);
+}
+
+//registry of factory configurations (point 12): the same overrides object -> the same class.
+const CONFIGS = new WeakMap();
+
+//THE FACTORY (points 11-12). With no argument — the base singleton, for free. With overrides —
+//a subclass instance cached by the object, with the listed methods replaced. An unknown method
+//name in overrides — we throw (point 6): otherwise a typo turns into silently dead code.
+export function _strim(overrides) {
+	if (!overrides || Object.keys(overrides).length === 0) return SINGLETON;
+	const hit = CONFIGS.get(overrides);
+	if (hit) return hit;
+	for (const k of Object.keys(overrides)) {
+		if (typeof overrides[k] !== 'function') throw new TypeError(`str-im: overrides.${k} must be a function`);
+		if (!(k in strim.prototype)) throw new TypeError(`str-im: unknown method '${k}' in overrides`);
+	}
+	//KEY POINT: super.method() inside an object-literal method resolves as
+	//Object.getPrototypeOf([[HomeObject]]).method, and the method's HomeObject is the
+	//overrides object itself. We set its prototype to strim.prototype — and super reaches the
+	//original, without copying methods (a copy would keep the old HomeObject and super would break).
+	Object.setPrototypeOf(overrides, strim.prototype);
+	const inst = Object.create(overrides); //inst -> overrides -> strim.prototype: instanceof works
+	Object.freeze(inst);
+	CONFIGS.set(overrides, inst);
+	return inst;
+}
+
+//DEFAULT ALPHABET (point 0.5): Latin + Cyrillic. The contentious y/й/ы/ь are moved into a
+//separate 'semivowel' set so vchar/cchar don't impose their classification. Registration is
+//process-wide, done once at module load.
+strim.alphabet('default',
+	'aeiouAEIOU' + 'аеёиоуэюяАЕЁИОУЭЮЯ',
+	'bcdfghjklmnpqrstvwxzBCDFGHJKLMNPQRSTVWXZ' + 'бвгджзклмнпрстфхцчшщБВГДЖЗКЛМНПРСТФХЦЧШЩ');
+strim.alphabet('semivowel', 'yYйЙыЫ', '');
+
+//the default instance (singleton). An ordinary user needs no new (points 11-12):
+//the default export is a ready instance, the class is available as a named export for str-ez.
+const SINGLETON = new strim();
+export default SINGLETON;
+export { strim, Mut };
