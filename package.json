@@ -1,0 +1,74 @@
+{
+  "name": "@slnknrr/str-ez",
+  "version": "1.2.0",
+  "description": "The friendly face of @slnknrr/str-im: the same zero-allocation string engine behind familiar names, plain booleans and ready arrays. utf-8 byte length and truncation, grapheme and display width, unique characters, runs, mixed-script and homoglyph checks, bounded edit distance, multi-pattern search, quote-aware split.",
+  "keywords": [
+    "string",
+    "strings",
+    "utf8",
+    "unicode",
+    "grapheme",
+    "codepoint",
+    "truncate",
+    "byte-length",
+    "display-width",
+    "unique",
+    "homoglyph",
+    "mixed-script",
+    "edit-distance",
+    "levenshtein",
+    "entropy",
+    "ngram",
+    "split",
+    "wrap",
+    "str-im"
+  ],
+  "license": "MIT",
+  "author": "Yury Slinkin <slnknrr.dev@gmail.com> (https://github.com/slnknrr-dev)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm/issues"
+  },
+  "homepage": "https://github.com/slnknrr-dev/str-lib-in-javascript-for-pm_npm/tree/str-ez#readme",
+  "funding": {
+    "type": "ko-fi",
+    "url": "https://ko-fi.com/slnknrr"
+  },
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./types/str-ez.d.ts",
+      "default": "./src/str-ez.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./src/str-ez.js",
+  "types": "./types/str-ez.d.ts",
+  "files": [
+    "src",
+    "types/str-ez.d.ts",
+    "README.md",
+    "LICENSE.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test",
+    "types": "tsc -p tsconfig.json",
+    "prepublishOnly": "npm run types && npm test"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@slnknrr/str-im": "^1.2.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}
